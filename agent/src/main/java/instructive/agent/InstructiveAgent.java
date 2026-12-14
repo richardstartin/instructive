@@ -19,7 +19,7 @@ public final class InstructiveAgent {
     private static Thread recordingHook;
 
     // The commands AgentControl runs; any other first argument means continuous profiling.
-    private static final Set<String> COMMANDS = Set.of("attach", "record", "stop", "detach");
+    private static final Set<String> COMMANDS = Set.of("attach", "record", "stop", "detach", "events");
 
     private static final String AGENT_CONTROL = "instructive.agent.AgentControl";
 

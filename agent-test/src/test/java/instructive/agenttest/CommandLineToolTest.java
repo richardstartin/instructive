@@ -102,6 +102,19 @@ class CommandLineToolTest {
     }
 
     @Test
+    void refusedMemoryEventPreservesTheFileAndDetaches() throws Exception {
+        String before = ask("check");
+        String pid = Long.toString(target.pid());
+        Path file = Files.writeString(directory.resolve("existing.rec"), "previous recording");
+        // Too large for PEBS and IBS, unsupported by SPE. No access to a PMU is needed.
+        String refused = tool(1, "record", pid, "-d", "1s", "-o", file.toString(), "--force",
+                "--mem", "-t", "load", "--ldlat", "2147483647");
+        assertTrue(refused.contains("agent: record:"), refused);
+        assertEquals("previous recording", Files.readString(file));
+        assertDetached(before);
+    }
+
+    @Test
     void stopsEarlyAndRefusesToOverwrite() throws Exception {
         String pid = Long.toString(target.pid());
         Path recording = directory.resolve("early.rec");

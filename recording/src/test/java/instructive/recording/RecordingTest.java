@@ -2,6 +2,7 @@ package instructive.recording;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -9,6 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -89,13 +92,131 @@ class RecordingTest {
     }
 
     @Test
+    void refusedMemorySectionsLeaveNoSamplesStringsOrCode(@TempDir Path directory) throws IOException {
+        var file = directory.resolve("refused.rec");
+        var good = method("first", 0x4000, 1, new int[0], new int[0], code(0x1c0, 1));
+        var bad = method("second", 0x6000, 2, new int[]{3}, new int[]{1}, code(0x1c0, 2));
+        var batch = new byte[MemoryProfile.RECORD_BYTES];
+        var invalid = new MemoryProfile("bad\0event", List.of(), "", List.of(good), List.of(), List.of(batch));
+        var profile = new MemoryProfile("event", List.of(), "", List.of(good), List.of(), List.of(batch));
+        try (var writer = RecordingWriter.create(file, environment(2))) {
+            assertThrows(IllegalArgumentException.class, () -> writer.writeMemoryMethods(List.of(good, bad)));
+            assertThrows(IllegalArgumentException.class, () -> writer.writeMemory(invalid));
+            writer.writeMemory(profile);
+            assertThrows(IllegalStateException.class, () -> writer.writeMemory(profile));
+            assertThrows(IllegalStateException.class, () -> writer.writeMemory(ByteBuffer.wrap(batch)));
+        }
+        assertArrayEquals(write(new Recording(environment(2), List.of(), profile)), Files.readAllBytes(file));
+    }
+
+    @Test
+    void cpuReaderFindsCodeFirstWrittenByMemory(@TempDir Path directory) throws IOException {
+        var file = directory.resolve("shared.rec");
+        var method = method("shared", 0x4000, 1, new int[0], new int[0], code(0x1c0, 1));
+        var window = new Window(0, 1, 1, 0, 0, 0, 0, List.of(method));
+        try (var writer = RecordingWriter.create(file, environment(2))) {
+            writer.writeMemory(ByteBuffer.allocateDirect(MemoryProfile.RECORD_BYTES));
+            writer.writeMemoryMethods(List.of(method));
+            writer.write(window);
+            writer.writeMemory(new MemoryProfile("event", List.of(), "", List.of(), List.of(), List.of()));
+        }
+        assertEquals(new Recording(environment(2), List.of(window)), RecordingReader.readCpu(file));
+    }
+
+    @Test
+    void refusedBatchStillAllowsFinalCpuWindowAndMemoryCode(@TempDir Path directory) throws IOException {
+        var file = directory.resolve("partial.rec");
+        var method = method("onlyMemory", 0x4000, 1, new int[0], new int[0], code(0x1c0, 1));
+        var window = new Window(0, 1, 0, 1, 0, 0, 0, List.of());
+        var batch = ByteBuffer.allocateDirect(MemoryProfile.RECORD_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        batch.putLong(8, 0x4020).putLong(40, 0x4000).putInt(56, 1).putInt(60, MemoryProfile.LOAD);
+        try (var writer = RecordingWriter.create(file, environment(2))) {
+            writer.writeMemory(batch);
+            assertThrows(IllegalArgumentException.class, () -> writer.writeMemory(ByteBuffer.allocate(1)));
+            writer.write(window);
+            writer.writeMemoryMethods(List.of(method));
+            writer.writeMemory(new MemoryProfile("event", List.of(), "incomplete=true", List.of(), List.of(), List.of()));
+        }
+        var recording = RecordingReader.read(file);
+        assertEquals(List.of(window), recording.windows());
+        assertEquals(List.of(method), recording.memory().methods());
+        assertEquals(1, recording.memory().batches().size());
+        assertEquals("incomplete=true", recording.memory().statistics());
+    }
+
+    @Test
+    void missingMemoryMetadataPreservesCpuWindowsAndSharedCode(@TempDir Path directory) throws IOException {
+        var file = directory.resolve("unfinished.rec");
+        var writer = RecordingWriter.create(file, environment(0));
+        var method = method("shared", 0x4000, 1, new int[0], new int[0], code(0x1c0, 1));
+        var window = new Window(0, 1, 1, 0, 0, 0, 0, List.of(method));
+        writer.writeMemory(ByteBuffer.allocateDirect(MemoryProfile.RECORD_BYTES));
+        writer.writeMemoryMethods(List.of(method));
+        writer.write(window);
+        var invalid = new MemoryProfile("bad\0metadata", List.of(), "", List.of(), List.of(), List.of());
+        assertThrows(IllegalArgumentException.class, () -> writer.writeMemory(invalid));
+        assertThrows(IOException.class, writer::close);
+        assertEquals(new Recording(environment(0), List.of(window)), RecordingReader.readCpu(file));
+        var partial = RecordingReader.read(file).memory();
+        assertTrue(partial.incomplete());
+        assertEquals(1, partial.batches().size());
+        assertTrue(partial.mappings().isEmpty());
+    }
+
+    @Test
+    void distinguishesPartialCoverageFromAnEarlyStop() {
+        var complete = new MemoryProfile("pmu", List.of(), "lost=0 dropped=0 peakUncovered=0 budgetDrops=0",
+                List.of(), List.of(), List.of());
+        assertFalse(complete.incomplete());
+        assertFalse(complete.hasLoss());
+        for (String stats : List.of("lost=3", "dropped=5", "peakUncovered=7", "failedOpens=1",
+                "throttles=1", "auxCollisions=2", "auxTruncated=1")) {
+            var partial = new MemoryProfile("pmu", List.of(), stats, List.of(), List.of(), List.of());
+            assertTrue(partial.hasLoss());
+            assertFalse(partial.incomplete());
+        }
+        for (String stats : List.of("budgetDrops=4096", "budgetDrops=0 incomplete=true")) {
+            assertTrue(new MemoryProfile("pmu", List.of(), stats, List.of(), List.of(), List.of()).incomplete());
+        }
+    }
+
+    @Test
+    void memoryBatchesRemainSeparateFromCpuWindows(@TempDir Path directory) throws IOException {
+        for (int shift : List.of(0, 2)) {
+            var code = method("onlyMemory", 0x4000, 11, new int[0], new int[0], code(0x1c0, 2));
+            var buffer = ByteBuffer.allocate(MemoryProfile.RECORD_BYTES)
+                    .order(ByteOrder.LITTLE_ENDIAN);
+            buffer.putLong(42).putLong(0x4020).putLong(0).putLong(0x1a51081042L).putLong(0x123400000190L)
+                    .putLong(0x4000).putInt(1001).putInt(3).putInt(11).putInt(35).putInt(1).putInt(0);
+            var memory = new MemoryProfile("pmu", List.of("?", "heap"), "lost=2", List.of(code),
+                    List.of("inline"), List.of(buffer.array()));
+            var recording = new Recording(environment(shift), List.of(), memory);
+            byte[] bytes = write(recording);
+            assertEquals(2, bytes[9]);
+            var copy = read(bytes);
+            assertTrue(copy.windows().isEmpty());
+            assertEquals(List.of(code), copy.memory().methods());
+            var samples = new ArrayList<MemoryProfile.Sample>();
+            copy.memory().forEach(samples::add);
+            assertEquals(1, samples.size());
+            assertEquals(400, samples.get(0).latency());
+            assertEquals(32, samples.get(0).pc() - samples.get(0).codeBegin());
+            var file = directory.resolve("test-" + shift);
+            RecordingWriter.write(copy, file);
+            assertArrayEquals(bytes, Files.readAllBytes(file));
+            assertThrows(RecordingFormatException.class, () -> read(Arrays.copyOf(bytes, lastSectionStart(bytes))));
+            assertThrows(IllegalArgumentException.class, () -> MemoryProfile.checkBatch(71));
+        }
+    }
+
+    @Test
     void writesFileLayout() throws IOException {
         Recording recording = new Recording(environment(2), List.of(new Window(5, 6, 1, 0, 0, 0, 0,
                 List.of(method("m", 0x1000, 1, new int[] {0}, new int[] {1}, null)))));
         byte[] bytes = write(recording);
         assertArrayEquals("INSTRUCT".getBytes(StandardCharsets.US_ASCII), Arrays.copyOf(bytes, 8));
         assertEquals(RecordingFormat.MAJOR_VERSION, bytes[8]);
-        assertEquals(RecordingFormat.MINOR_VERSION, bytes[9]);
+        assertEquals(1, bytes[9], "CPU-only files must remain readable by 1.1 tools");
         assertEquals(RecordingFormat.HEADER, bytes[10]);
         // The dictionary: its length, 28, as a varint padded to 5 bytes, then 3 strings, the
         // class signature first.

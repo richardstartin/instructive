@@ -6,6 +6,8 @@ directly (no JVM is started for them), and need only Python 3 and the agent jar:
 
   jvms                         list the JVMs this user can attach to
   record PID -d 30s -o FILE    attach if needed, sample CPU time for 30s, write FILE
+  record PID ... --mem         include precise Linux memory events where supported
+  mem events PID               probe memory sampling inside a target JVM
   status PID                   what the agent is doing (doesn't load it)
   stop PID                     finish a recording early
   detach PID                   stop and unload everything the agent started
@@ -14,6 +16,8 @@ directly (no JVM is started for them), and need only Python 3 and the agent jar:
 Analysis commands read a recording anywhere there is a JVM (17+) and the analyse,
 disassemble and recording jars:
 
+  mem FILE [-t load] [-s KEYS] memory sites, latency, sources, TLB and snoops
+  profile FILE NAME --mem      exact memory operations beside the disassembly
   hotspots FILE [--top 5]      the hottest compiled methods, and the rules each triggers
   profile FILE RANK|NAME       one method's sampled instructions (--range, --all, --bytes)
   gantt FILE RANK|NAME -o F    an HTML Gantt chart of its hottest loop (--loop OFFSET, --method)
@@ -44,7 +48,7 @@ LIB = os.environ.get("INSTRUCTIVE_LIB", os.path.join(os.path.dirname(HERE), "lib
 # Without the jars beside it (the script run from a checkout), say where they come from.
 MISSING_JARS = ("set INSTRUCTIVE_LIB to the directory holding the jars; in a checkout, "
                 "`./gradlew :cli:dist` lays the tool out in cli/build/instructive")
-ANALYSIS_COMMANDS = ("hotspots", "profile", "gantt")
+ANALYSIS_COMMANDS = ("mem", "hotspots", "profile", "gantt")
 
 PREFIX = "instructive.agent."
 ATTACH_TIMEOUT = 10.0
@@ -340,6 +344,16 @@ def do_detach(args):
           % args.pid)
 
 
+def do_events(args):
+    check_attachable(args.pid)
+    attached = PREFIX + "state" in properties(args.pid)
+    try:
+        print(command(args, "events")[PREFIX + "events"])
+    finally:
+        if not attached and properties(args.pid).get(PREFIX + "state") == "idle":
+            command(args, "detach")
+
+
 def do_record(args):
     check_attachable(args.pid)
     duration = parse_duration(args.duration)
@@ -353,13 +367,29 @@ def do_record(args):
     # agent rather than two, and each prints a warning in the JVM on JDK 21+.
     options = "duration=%d,window=%d,overwrite=%s,detach=%s,file=%s" % (
         duration * 1000, window * 1000, str(args.force).lower(), str(args.detach).lower(), output)
-    props = command(args, "record", options)
+    if args.mem:
+        ops = {"load": 1, "store": 2, "load,store": 3}[args.type or "load,store"]
+        if args.period is not None and not 1000 <= args.period <= 2147483647:
+            raise CliError("period must be between 1000 and 2147483647")
+        if args.ldlat is not None and (args.ldlat < 1 or ops == 2):
+            raise CliError("--ldlat requires loads and a positive threshold")
+        options = ("mem=true,ops=%d,period=%d,latency=%d,raw=%s," %
+                   (ops, args.period or 1000003, args.ldlat or 0, str(args.addresses == "raw").lower())) + options
+    elif any(x is not None for x in (args.type, args.period, args.ldlat, args.addresses)):
+        raise CliError("memory options require --mem")
+    fresh = args.mem and PREFIX + "state" not in properties(args.pid)
+    try:
+        props = command(args, "record", options)
+    except CliError:
+        if fresh and properties(args.pid).get(PREFIX + "state") == "idle":
+            command(args, "detach")
+        raise
     if props.get(PREFIX + "state") != "recording":
         raise CliError("the agent didn't start recording: " + describe_state(args.pid, props))
     if args.no_wait:
-        print("JVM %d: recording to %s for %g s%s; then `%s hotspots %s`"
+        print("JVM %d: recording to %s for %g s%s; then `%s %s %s`"
               % (args.pid, output, duration, ", then detaching" if args.detach else "",
-                 os.path.basename(sys.argv[0]), output))
+                 os.path.basename(sys.argv[0]), "mem" if args.mem else "hotspots", output))
         return
     print("JVM %d: recording to %s for %g s..." % (args.pid, output, duration), file=sys.stderr)
     try:
@@ -373,7 +403,7 @@ def do_record(args):
     state = props.get(PREFIX + "state")
     if state is None:
         # Detached itself, taking its properties with it: the file says how it went.
-        if not is_finished_recording(output):
+        if not is_finished_recording(output, args.mem):
             raise CliError("JVM %d: the recording %s wasn't finished" % (args.pid, output))
         print("JVM %d: recorded %s and detached" % (args.pid, output))
     else:
@@ -381,14 +411,34 @@ def do_record(args):
         if state != "finished":
             raise CliError(summary)
         print(summary)
-    print("Next: %s hotspots %s" % (os.path.basename(sys.argv[0]), output))
+    print("Next: %s %s %s" % (os.path.basename(sys.argv[0]), "mem" if args.mem else "hotspots", output))
 
 
-def is_finished_recording(path):
-    """A finished recording starts with its magic; until then the file starts with chunks."""
+def is_finished_recording(path, memory):
+    """After self-detach a readable file can still contain a failed memory stream."""
     try:
         with open(path, "rb") as f:
-            return f.read(8) == b"INSTRUCT"
+            if f.read(8) != b"INSTRUCT":
+                return False
+            if not memory:
+                return True
+            if f.read(2) != b"\x01\x02":
+                return False
+            # The agent pads section lengths to five LEB128 bytes. Seek over the
+            # samples and code, reading only the event and statistics in MEM_INFO.
+            while True:
+                header = f.read(6)
+                if len(header) != 6:
+                    return False
+                size = sum((b & 0x7f) << (7 * i) for i, b in enumerate(header[1:]))
+                if header[0] == 0x06:
+                    fields = f.read(min(size, 4096)).split(b"\0", 2)
+                    if len(fields) != 3:
+                        return False
+                    if b"incomplete=true" in fields[1].split():
+                        raise CliError("memory sampling failed, partial recording available at %s" % path)
+                    return True
+                f.seek(size, os.SEEK_CUR)
     except OSError:
         return False
 
@@ -489,6 +539,9 @@ def analysis_command(argv):
 
 def main(argv):
     analysis = analysis_command(argv)
+    if analysis and analysis[0] == "mem" and analysis[1][:1] == ["events"]:
+        argv = argv[:len(argv) - len(analysis[1]) - 1] + ["events"] + analysis[1][1:]
+        analysis = None
     if analysis is not None:
         try:
             return do_analyse(*analysis)
@@ -512,6 +565,12 @@ def main(argv):
     record.add_argument("-o", "--output", required=True, help="the recording file, written by the JVM")
     record.add_argument("--window", default="60s",
                         help="counts are reset after each window, before they can saturate (default 60s)")
+    with_pid("events", "probe user-space memory events in the target JVM (mem events PID)")
+    record.add_argument("--mem", action="store_true", help="also sample Linux hardware memory accesses")
+    record.add_argument("-t", "--type", choices=("load", "store", "load,store"))
+    record.add_argument("--period", type=int, help="hardware sample period (default 1000003)")
+    record.add_argument("--ldlat", type=int, help="hardware load latency threshold when supported")
+    record.add_argument("--addresses", choices=("raw", "redacted"), help="data address retention (default redacted)")
     record.add_argument("--force", action="store_true", help="overwrite the file if it exists")
     record.add_argument("--detach", action="store_true", help="detach the agent once the recording is written")
     record.add_argument("--no-wait", action="store_true", help="start recording and return; the agent stops itself")
@@ -520,7 +579,8 @@ def main(argv):
     with_pid("detach", "stop and unload everything the agent started in a JVM")
     commands.add_parser("jvms", help="list the JVMs this user can attach to")
     # Listed in the help only: analysis_command runs them before parsing.
-    for name, help_text in (("hotspots", "the hottest compiled methods in a recording, and the rules they trigger"),
+    for name, help_text in (("mem", "memory sites and hardware latency in a recording"),
+                            ("hotspots", "the hottest compiled methods in a recording, and the rules they trigger"),
                             ("profile", "one recorded method's instructions and samples"),
                             ("gantt", "an HTML Gantt chart of when a recorded method's hottest loop's instructions issue")):
         sub = commands.add_parser(name, help=help_text, add_help=False)
@@ -528,7 +588,7 @@ def main(argv):
 
     args = parser.parse_args(argv)
     try:
-        handler = {"attach": do_attach, "record": do_record, "status": do_status, "stop": do_stop,
+        handler = {"events": do_events, "attach": do_attach, "record": do_record, "status": do_status, "stop": do_stop,
                    "detach": do_detach, "jvms": do_jvms}.get(args.command)
         if handler is None:
             parser.print_help()

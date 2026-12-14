@@ -8,7 +8,11 @@ import java.util.Objects;
  * {@link RecordingWriter} writes one and {@link RecordingReader} reads it back; the format
  * is specified in {@code recording/FORMAT.md}.
  */
-public record Recording(Environment environment, List<Window> windows) {
+public record Recording(Environment environment, List<Window> windows, MemoryProfile memory) {
+    public Recording(Environment environment, List<Window> windows) {
+        this(environment, windows, null);
+    }
+
     public Recording {
         Objects.requireNonNull(environment, "environment");
         windows = List.copyOf(windows);

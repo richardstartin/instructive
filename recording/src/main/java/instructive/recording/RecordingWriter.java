@@ -134,9 +134,46 @@ public final class RecordingWriter implements Closeable {
         }
     }
 
+    /** Append a batch from the reusable native drain buffer. */
+    public synchronized void writeMemory(ByteBuffer batch) throws IOException {
+        if (closed) {
+            throw new IOException("the recording is closed");
+        }
+        try {
+            chunks.batch(batch, encoder);
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
+    /** Append the sampled compilations for one drain window, sharing code with CPU chunks. */
+    public synchronized void writeMemoryMethods(List<MethodRecord> methods) throws IOException {
+        if (closed) {
+            throw new IOException("the recording is closed");
+        }
+        try {
+            chunks.appendMemory(methods, null, encoder);
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
+    /** Finish a live memory stream or write a complete offline profile. */
+    public synchronized void writeMemory(MemoryProfile profile) throws IOException {
+        if (closed) {
+            throw new IOException("the recording is closed");
+        }
+        try {
+            chunks.memory(profile, encoder);
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
     /**
      * Finishes the recording: writes the header and dictionary before the chunks and
      * truncates the file to its length. Does nothing if already closed.
+     * If memory metadata is missing, saves a partial recording and reports the failure.
      */
     @Override
     public synchronized void close() throws IOException {
@@ -144,7 +181,14 @@ public final class RecordingWriter implements Closeable {
             return;
         }
         closed = true;
+        boolean missingInfo = chunks.memory && !chunks.memoryFinished;
         try {
+            if (missingInfo) {
+                // CPU chunks can reference MEM_CODE. Keep the stream readable even
+                // if the agent couldn't supply the mapping table or inline scopes.
+                chunks.memory(new MemoryProfile("memory metadata unavailable", List.of(),
+                        "incomplete=true metadataMissing=true", List.of(), List.of(), List.of()), encoder);
+            }
             int end = encoder.position();
             // Encoded after the chunks first, only to learn its length.
             chunks.prefix(environment, encoder);
@@ -166,6 +210,9 @@ public final class RecordingWriter implements Closeable {
             // Nothing uses the mapping once closed.
             Unmapper.unmap(encoder.buffer());
             channel.truncate(end + length);
+            if (missingInfo) {
+                throw new IOException("missing memory stream metadata, saved a partial recording");
+            }
         } catch (UncheckedIOException e) {
             throw e.getCause();
         } finally {
@@ -179,6 +226,7 @@ public final class RecordingWriter implements Closeable {
             for (Window window : recording.windows()) {
                 writer.write(window);
             }
+            if (recording.memory() != null) writer.writeMemory(recording.memory());
         }
     }
 
@@ -197,6 +245,7 @@ public final class RecordingWriter implements Closeable {
             for (Window window : recording.windows()) {
                 chunks.encode(window, body);
             }
+            if (recording.memory() != null) chunks.memory(recording.memory(), body);
             chunks.prefix(recording.environment(), prefix);
         } catch (UncheckedIOException e) {
             throw e.getCause();
@@ -247,21 +296,95 @@ public final class RecordingWriter implements Closeable {
                 }
                 out.endSection(lengthAt);
             } catch (RuntimeException e) {
-                out.position(start);
-                while (strings.size() > stringsBefore) {
-                    codes.remove(strings.remove(strings.size() - 1));
-                }
-                for (int i = 0; i < codeAdded.size(); i++) {
-                    codeWritten.remove(codeAdded.get(i));
-                }
+                rollback(out, start, stringsBefore);
                 throw e;
             }
+        }
+
+        private void rollback(Encoder out, int start, int stringsBefore) {
+            out.position(start);
+            while (strings.size() > stringsBefore) {
+                codes.remove(strings.remove(strings.size() - 1));
+            }
+            for (int i = 0; i < codeAdded.size(); i++) {
+                codeWritten.remove(codeAdded.get(i));
+            }
+        }
+
+        private boolean memory;
+        private boolean memoryFinished;
+
+        void batch(ByteBuffer batch, Encoder out) {
+            checkMemoryOpen();
+            int length = batch.remaining();
+            MemoryProfile.checkBatch(length);
+            out.ensure(length + 6);
+            int at = out.beginSection(RecordingFormat.MEM_BATCH);
+            out.buffer().put(out.position(), batch, batch.position(), length);
+            out.position(out.position() + length);
+            out.endSection(at);
+            memory = true;
+        }
+
+        private void checkMemoryOpen() {
+            if (memoryFinished) {
+                throw new IllegalStateException("the memory stream is finished");
+            }
+        }
+
+        void memory(MemoryProfile profile, Encoder out) {
+            appendMemory(profile.methods(), profile, out);
+        }
+
+        // A live window supplies just its methods. The final call also supplies MEM_INFO.
+        void appendMemory(List<MethodRecord> methods, MemoryProfile profile, Encoder out) {
+            checkMemoryOpen();
+            int start = out.position();
+            int stringsBefore = strings.size();
+            boolean hadMemory = memory;
+            codeAdded.clear();
+            try {
+                if (profile != null) {
+                    for (byte[] bytes : profile.batches()) {
+                        batch(ByteBuffer.wrap(bytes), out);
+                    }
+                }
+                if (!methods.isEmpty()) {
+                    int at = out.beginSection(RecordingFormat.MEM_CODE);
+                    out.writeVarint(methods.size());
+                    for (MethodRecord method : methods) {
+                        writeMethod(method, out);
+                    }
+                    out.endSection(at);
+                    memory = true;
+                }
+                if (profile != null) {
+                    writeMemoryInfo(profile, out);
+                    memoryFinished = true;
+                }
+            } catch (RuntimeException e) {
+                rollback(out, start, stringsBefore);
+                memory = hadMemory;
+                throw e;
+            }
+        }
+
+        private void writeMemoryInfo(MemoryProfile profile, Encoder out) {
+            int at = out.beginSection(RecordingFormat.MEM_INFO);
+            out.writeString(profile.event());
+            out.writeString(profile.statistics());
+            out.writeVarint(profile.mappings().size());
+            for (String name : profile.mappings()) out.writeString(name);
+            out.writeVarint(profile.scopes().size());
+            for (String scope : profile.scopes()) out.writeString(scope);
+            out.endSection(at);
+            memory = true;
         }
 
         void prefix(Environment environment, Encoder out) {
             out.writeBytes(RecordingFormat.MAGIC);
             out.writeVarint(RecordingFormat.MAJOR_VERSION);
-            out.writeVarint(RecordingFormat.MINOR_VERSION);
+            out.writeVarint(memory ? RecordingFormat.MINOR_VERSION : 1);
             int header = out.beginSection(RecordingFormat.HEADER);
             writeHeader(environment, out);
             out.endSection(header);

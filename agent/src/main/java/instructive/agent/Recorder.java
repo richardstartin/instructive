@@ -68,12 +68,12 @@ public final class Recorder implements Closeable {
      * window starts now.
      */
     public Recorder(Path file) throws IOException {
-        this(file, true);
+        this(file, true, currentEnvironment());
     }
 
-    private Recorder(Path file, boolean replace) throws IOException {
-        windowStart = epochNanos();
-        environment = environment(windowStart);
+    Recorder(Path file, boolean replace, Environment environment) throws IOException {
+        windowStart = environment.createdNanos();
+        this.environment = environment;
         writer = replace ? RecordingWriter.open(file, environment) : RecordingWriter.create(file, environment);
     }
 
@@ -85,7 +85,7 @@ public final class Recorder implements Closeable {
      *     as it is
      */
     public static Recorder create(Path file) throws IOException {
-        return new Recorder(file, false);
+        return new Recorder(file, false, currentEnvironment());
     }
 
     /** Where this recording is being made. */
@@ -108,12 +108,25 @@ public final class Recorder implements Closeable {
      *     starts anyway
      */
     public synchronized Window capture() throws IOException {
+        return capture(null);
+    }
+
+    void drain(MemorySession memory, boolean stop) throws IOException {
+        memory.drain(writer, stop);
+    }
+
+    void finishMemory(MemorySession memory) throws IOException {
+        memory.finish(writer);
+    }
+
+    synchronized Window capture(MemorySession memory) throws IOException {
+        Map<Long, MemorySession.Hit> hits = memory == null ? Map.of() : memory.hits();
         capturing.clear();
         long end = epochNanos();
         Map<CodeKind, Long> kinds = Sampler.kindCounts();
         List<InstructionProfile> sampled = new ArrayList<>();
         Sampler.forEachMethod(profile -> {
-            if (profile.total() > 0) {
+            if (profile.total() > 0 || (!hits.isEmpty() && hits.containsKey(profile.address()))) {
                 try {
                     sampled.add(profile.snapshot());
                 } catch (ConcurrentModificationException unloaded) {
@@ -122,10 +135,17 @@ public final class Recorder implements Closeable {
             }
         });
         List<MethodRecord> methods = new ArrayList<>(sampled.size());
+        List<MethodRecord> memoryMethods = new ArrayList<>();
         for (InstructionProfile profile : sampled) {
-            // The snapshot's total may predate the pass's read, but is at least 1.
+            // A method sampled only by the PMU has no CPU counts.
             if (profile.total() > 0) {
-                methods.add(record(profile));
+                methods.add(record(profile, 0));
+            }
+            if (!hits.isEmpty()) {
+                var hit = hits.get(profile.address());
+                if (hit != null && hit.compileId() == profile.compileId()) {
+                    memoryMethods.add(record(profile, hit.count()));
+                }
             }
         }
         Window window = new Window(windowStart, end, kinds.get(CodeKind.COMPILED), kinds.get(CodeKind.INTERPRETED),
@@ -133,6 +153,9 @@ public final class Recorder implements Closeable {
         windowStart = end;
         try {
             writer.write(window);
+            if (!memoryMethods.isEmpty()) {
+                writer.writeMemoryMethods(memoryMethods);
+            }
             captured.addAll(capturing);
         } finally {
             capturing.clear();
@@ -149,12 +172,12 @@ public final class Recorder implements Closeable {
         writer.close();
     }
 
-    private MethodRecord record(InstructionProfile profile) {
+    private MethodRecord record(InstructionProfile profile, long memoryCount) {
         if (profile.pcShift() != environment.instructionSizeShift()) {
             throw new IllegalStateException("the sampler counts every " + profile.bytesPerCount()
                     + " bytes, but this architecture's instruction size shift is " + environment.instructionSizeShift());
         }
-        CharBuffer counts = profile.counts();
+        CharBuffer counts = memoryCount > 0 ? CharBuffer.allocate(0) : profile.counts();
         int nonZero = 0;
         for (int i = 0; i < counts.limit(); i++) {
             if (counts.get(i) != 0) {
@@ -182,7 +205,8 @@ public final class Recorder implements Closeable {
                 capturing.add(compilation);
             }
         }
-        return new MethodRecord(profile.profileLength(), profile.address(), profile.total(), profile.compileId(),
+        long count = memoryCount > 0 ? memoryCount : profile.total();
+        return new MethodRecord(profile.profileLength(), profile.address(), count, profile.compileId(),
                 profile.headerOffset(), codeSize, profile.compLevel(), string(0, profile.classSignatureCode(), profile),
                 string(1, profile.methodNameCode(), profile), string(2, profile.methodSignatureCode(), profile),
                 profile.hasMissingCounts(), offsets, values, code);

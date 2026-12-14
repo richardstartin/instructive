@@ -45,6 +45,11 @@ public final class Main {
 
     private static final String USAGE = """
             usage:
+              mem <recording> [-t load|store|other|rmw] [-s code,site,mem,tlb,region,tid,cpu,...]
+                  [--top N] [--where key=value] [--by weight|samples|mean|perf-weight] [--format json]
+                  [-D for raw TSV]
+              profile <recording> <rank|name> --mem [--compile-id ID] [--range FROM-TO]
+                  Exact memory samples and disassembly.
               hotspots <recording> [--top N] [--all-findings]
                   The N (default 5) compiled methods with most samples, and the rules each triggers;
                   findings covering under 1% of a method's samples are only counted, unless --all-findings.
@@ -78,7 +83,11 @@ public final class Main {
         try {
             switch (args[0]) {
                 case "hotspots" -> hotspots(args, out);
-                case "profile" -> profile(args, out);
+                case "mem" -> MemoryReport.run(args, out);
+                case "profile" -> {
+                    if (List.of(args).contains("--mem")) MemoryReport.run(args, out);
+                    else profile(args, out);
+                }
                 case "gantt" -> gantt(args, out);
                 default -> throw new UsageException("unknown command: " + args[0]);
             }
@@ -106,7 +115,7 @@ public final class Main {
             }
         }
         Path file = Path.of(args[1]);
-        Hotspots hotspots = Hotspots.of(RecordingReader.read(file));
+        Hotspots hotspots = Hotspots.of(RecordingReader.readCpu(file));
         describe(file, hotspots, out);
         List<MethodRecord> methods = hotspots.methods();
         if (methods.isEmpty()) {
@@ -245,7 +254,7 @@ public final class Main {
             }
         }
         Path file = Path.of(args[1]);
-        Hotspots hotspots = Hotspots.of(RecordingReader.read(file));
+        Hotspots hotspots = Hotspots.of(RecordingReader.readCpu(file));
         MethodRecord method = select(hotspots, selector, compileId, out);
         Analysis analysis = Analysis.of(hotspots.recording().environment());
         out.printf(Locale.ROOT, "#%d ", hotspots.rankOf(method));
@@ -287,7 +296,7 @@ public final class Main {
             throw new UsageException("--loop and --method can't be combined");
         }
         Path file = Path.of(args[1]);
-        Hotspots hotspots = Hotspots.of(RecordingReader.read(file));
+        Hotspots hotspots = Hotspots.of(RecordingReader.readCpu(file));
         MethodRecord method = select(hotspots, selector, compileId, output == null ? System.err : out);
         if (method.code() == null) {
             throw new IllegalArgumentException("the machine code of " + method.name() + " wasn't captured");

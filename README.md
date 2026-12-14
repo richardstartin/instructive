@@ -2519,6 +2519,25 @@ branch on every element, and on N1 the vectorised loops.
 
 ## Using it
 
+### Linux memory sampling (experimental)
+
+Build with `./gradlew :cli:dist` and use the script in `cli/build/instructive/bin`.
+
+```bash
+instructive mem events "$pid"
+instructive record "$pid" --mem -t load -d 10s -o app.rec --detach
+instructive hotspots app.rec
+instructive mem app.rec -s code,mem,tlb
+instructive profile app.rec 1 --mem
+```
+
+This adds hardware samples from the attached JVM, including JNI and native threads.
+The normal CPU profile uses the same file. A supported Linux PMU and permission to
+open it in the target are required. No JVM debug flags, class files or debug symbol
+packages are needed for instruction profiles. See [events, attribution, overhead and
+known limits](docs/memory.md) for how to read
+the modelled IPC alongside measured latency.
+
 ### From the command line
 
 `cli/bin/instructive` (laid out with its jars by `./gradlew :cli:dist` in

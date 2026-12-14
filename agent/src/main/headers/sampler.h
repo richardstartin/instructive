@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include "memory_sampler.h"
 
 #include "code_cache.h"
 #include "compiled_method_map.h"
@@ -43,6 +44,11 @@ public:
     // `counter_capacity` bytes are reserved for per-PC counters.
     Sampler(JavaVM* vm, jvmtiEnv* jvmti, size_t counter_capacity = DEFAULT_COUNTER_CAPACITY);
     ~Sampler();
+
+    std::unique_ptr<MemorySampler> memory;
+    std::atomic<bool> memory_threads_changed{false};
+    void track_memory(bool active);
+    bool memory_valid(uint64_t begin, uint64_t time) const;
 
     Sampler(const Sampler&) = delete;
     Sampler& operator=(const Sampler&) = delete;
@@ -108,6 +114,12 @@ private:
     void describe(jvmtiEnv* jvmti, jmethodID method, uint32_t* class_code, uint32_t* name_code,
                   uint32_t* signature_code);
 
+    // A conservative time fence per bucket. Collisions can only reject an attribution.
+    struct Fences {
+        std::atomic<uint64_t> loads[65536]{};
+    };
+    std::unique_ptr<Fences> fences_;
+    std::atomic<Fences*> active_fences_{nullptr};
     JavaVM* vm_;
     jvmtiEnv* jvmti_;
     VMStructs vm_structs_;

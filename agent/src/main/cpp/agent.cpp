@@ -82,7 +82,82 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void* reserved) {
     sampler = nullptr;
 }
 
+namespace {
+jobjectArray strings(JNIEnv* env, const std::vector<std::string>& values) {
+    auto result = env->NewObjectArray(values.size(), env->FindClass("java/lang/String"), nullptr);
+    if (!result) return nullptr;
+    for (size_t i = 0; i < values.size(); ++i) {
+        auto value = env->NewStringUTF(values[i].c_str());
+        if (!value) return nullptr;
+        env->SetObjectArrayElement(result, i, value);
+        env->DeleteLocalRef(value);
+    }
+    return result;
+}
+
+template <class F>
+auto memory_call(JNIEnv* env, F action) -> decltype(action()) {
+    try { return action(); }
+    catch (const std::exception& e) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), e.what());
+        return {};
+    }
+}
+}  // namespace
+
 extern "C" {
+
+JNIEXPORT jstring JNICALL Java_instructive_agent_MemorySession_open0(
+        JNIEnv* env, jclass, jint period, jint ops, jint latency, jboolean raw, jboolean probe) {
+    return memory_call(env, [&]() {
+        auto memory = std::make_unique<instructive::MemorySampler>();
+        if (!probe) sampler->track_memory(true);
+        try {
+            auto event = memory->start(period, ops, latency, raw, probe);
+            if (!probe) sampler->memory = std::move(memory);
+            return env->NewStringUTF(event.c_str());
+        } catch (...) {
+            if (!probe) sampler->track_memory(false);
+            throw;
+        }
+    });
+}
+
+JNIEXPORT jint JNICALL Java_instructive_agent_MemorySession_drain0(JNIEnv* env, jclass, jobject buffer, jboolean stop) {
+    return memory_call(env, [&]() -> jint {
+        if (stop) sampler->memory->disable();
+        auto samples = static_cast<instructive::MemorySample*>(env->GetDirectBufferAddress(buffer));
+        size_t count = sampler->memory->drain(*sampler, samples,
+                env->GetDirectBufferCapacity(buffer) / sizeof(*samples));
+        return count * sizeof(*samples);
+    });
+}
+
+JNIEXPORT void JNICALL Java_instructive_agent_MemorySession_abort0(JNIEnv*, jclass) {
+    sampler->memory->release();
+    sampler->track_memory(false);
+}
+
+JNIEXPORT jlongArray JNICALL Java_instructive_agent_MemorySession_touched0(JNIEnv* env, jclass) {
+    return memory_call(env, [&]() {
+        auto methods = sampler->memory->touched();
+        auto result = env->NewLongArray(methods.size());
+        if (result && !methods.empty()) env->SetLongArrayRegion(result, 0, methods.size(), methods.data());
+        return result;
+    });
+}
+
+JNIEXPORT jobjectArray JNICALL Java_instructive_agent_MemorySession_info0(JNIEnv* env, jclass) {
+    return memory_call(env, [&]() {
+        return strings(env, sampler->memory->metadata());
+    });
+}
+
+JNIEXPORT void JNICALL Java_instructive_agent_MemorySession_close0(JNIEnv*, jclass) {
+    sampler->track_memory(false);
+    sampler->memory.reset();
+}
+
 
 JNIEXPORT jboolean JNICALL Java_instructive_agent_Sampler_start0(JNIEnv* env, jclass cls) {
     if (sampler->start()) {

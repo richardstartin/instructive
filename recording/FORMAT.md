@@ -53,6 +53,9 @@ method  | 7 varint fields | 3 name codes | flags | counters: (offset, count)... 
 | 0x01 | HEADER | Once, first after the version |
 | 0x02 | DICTIONARY | Once, after the header and before any chunk |
 | 0x03 | CHUNK | Once per reset window |
+| 0x04 | MEM_BATCH | Zero or more batches in a 1.2 file |
+| 0x05 | MEM_CODE | Zero or more lists of sampled compilations in a 1.2 file |
+| 0x06 | MEM_INFO | Once after all memory batches and code in a 1.2 file |
 
 **Writing a recording:** the dictionary comes first but must hold every string the chunks use. The writer encodes each window's chunk into the memory-mapped file as the window ends, from the start of the file, keeping only the dictionary and the set of compilations whose code it has written in memory. When the recording ends it moves the chunks up to make room, writes the magic, version, header and dictionary before them, and truncates the file to its length. Until then the file isn't a readable recording. A truncated file is detected by a section whose `length` runs past end of file.
 
@@ -128,10 +131,52 @@ Every integer is a varint, every string null-terminated UTF-8; nothing is aligne
 
 - **Varint:** unsigned LEB128, 7 bits per byte, low bits first, high bit set on every byte but the last. Values up to 127 take one byte, a 64-bit address at most 10 (usually 6).
 - **Zigzag:** signed fields map `n` to `(n << 1) ^ (n >> 63)` before LEB128, so -1 takes one byte rather than ten.
-- **Strings:** only in the HEADER and the DICTIONARY. JVMTI hands out modified UTF-8; the writer converts it to standard UTF-8 (supplementary characters as 4-byte sequences, U+0000 never written) and appends one zero byte.
+- **Strings:** in the HEADER, DICTIONARY and MEM_INFO. JVMTI hands out modified UTF-8; the writer converts it to standard UTF-8 (supplementary characters as 4-byte sequences, U+0000 never written) and appends one zero byte.
 - **Missing names:** a string the agent couldn't intern (`NO_CODE`) is the empty string in the dictionary, so a method record always carries a valid code.
-- **Timestamps:** epoch nanoseconds as varints.
+- **Timestamps:** epoch nanoseconds as varints for CPU windows. The separate memory stream uses monotonic time.
 - **Compression:** none. Code bytes are stored raw, exactly as copied from the code heap. On recorded listings, an instruction dictionary saved 22% on AArch64 and 9% on x86-64, and compressing each method alone 11-20%; only compressing all code together paid (52-61%), which a user can get by compressing the finished file.
+
+## Memory stream (1.2)
+
+CPU-only writers keep producing 1.1. Memory sections can be interleaved with
+CPU chunks. CPU-only analysis skips sample payloads but reads shared code.
+
+**MEM_BATCH** contains up to 4096 records with no count or padding. Its byte
+length must be a multiple of 72. Fields use fixed-width little-endian integers
+in the following order. Records arrive in drain order across multiple threads.
+
+| Byte | Field | Meaning |
+| --- | --- | --- |
+| 0 | u64 time | Monotonic nanoseconds, converted from the virtual counter for SPE |
+| 8 | u64 pc | Sampled IP or file-relative offset when codeMap is nonzero |
+| 16 | u64 address | Zero, a file offset (64), or a raw data address (8) according to flags |
+| 24 | u64 source | Linux data_src or SPE events (bits 0–31) and optional source (32–47, bit 63 marks presence) |
+| 32 | u64 weight | Linux weight_struct or SPE total, issue and translation counters at bit offsets 0, 32 and 48 |
+| 40 | u64 codeBegin | Zero for unresolved or native code |
+| 48 | i32 tid | Target thread |
+| 52 | i32 cpu | CPU or −1 if unavailable |
+| 56 | i32 compileId | Compilation id or −1 |
+| 60 | u32 flags | Exact IP 1, address available 2, SPE 4, raw 8, store 16, load 32, file offset 64 |
+| 64 | u32 dataMap | Mapping index, zero for unknown |
+| 68 | u32 codeMap | Mapping index, zero for unknown or JIT |
+
+**MEM_CODE** contains a varint count then ordinary method records. The total
+counts memory samples, the sparse counter list is empty, and CPU totals stay
+independent. Code bytes and dictionary entries are shared across both streams.
+Join by codeBegin and compileId. Samples can outlive their method metadata.
+
+**MEM_INFO** contains two zero-terminated strings for the event description
+and statistics, a varint mapping count and its strings, then a varint scope
+count and its strings. Hardware-only recordings write zero scopes. Each mapping is a label, optionally followed by
+tab-separated decimal start and file offset in raw mode. A scope starts with
+decimal codeBegin and compileId separated by a tab. Each following newline
+starts a decimal PC offset and one or more method and signed BCI pairs,
+leaf first, with tabs separating fields.
+
+Mapping indices remain stable across refreshes. A range that disappears or
+changes is labelled `[changed]`. If final metadata is unavailable, the writer
+can publish an empty mapping and scope table with `incomplete=true metadataMissing=true`.
+Readers must treat missing labels as unknown.
 
 ## Compatibility and extensibility
 
@@ -141,6 +186,7 @@ Readers accept a file with the same major version and a minor version no newer t
 | --- | --- |
 | 1.0 | First version |
 | 1.1 | HEADER ends with `cpu` and `cpu name`; a 1.0 file reads as an unknown CPU |
+| 1.2 | Independent memory stream and its compilation metadata |
 
 - **Minor (additive):** new section types; new header flags (they are name/value pairs); new fields appended at the end of a record. Records have no length prefix of their own, so the file's minor version tells the reader which appended fields each record has.
 - **Major (breaking):** reordering, removing or changing the type of a field; changing the varint or string encoding.

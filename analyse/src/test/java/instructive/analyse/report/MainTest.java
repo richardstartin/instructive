@@ -8,6 +8,9 @@ import instructive.disassemble.Disassembler;
 import instructive.disassemble.Instruction;
 import instructive.recording.Environment;
 import instructive.recording.MethodRecord;
+import instructive.recording.MemoryProfile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import instructive.recording.Recording;
 import instructive.recording.RecordingWriter;
 import instructive.recording.Window;
@@ -170,6 +173,7 @@ class MainTest {
         assertTrue(run(1, "profile", file.toString(), "NoSuchMethod").contains("no compiled method matches"));
         assertTrue(run(1, "profile", file.toString(), "9").contains("no method ranked 9"));
         assertTrue(run(2, "hotspots").contains("usage:"));
+        assertTrue(run(2, "mem").contains("usage:"));
         assertTrue(run(0, "hotspots", "--help").contains("usage:"));
         assertTrue(run(0, "profile", file.toString(), "1", "-h").contains("usage:"));
         assertTrue(run(2, "hotspots", file.toString(), "--top", "0").contains("--top needs a positive number"));
@@ -281,6 +285,50 @@ class MainTest {
                 + "assumed: SVE's minimum"), html);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"aarch64", "x86_64"})
+    void memoryOnlyMethodAndSourceDecoding(String arch) throws IOException {
+        boolean arm = arch.equals("aarch64");
+        var environment = new Environment(1, "Linux", "6.1", arch, "musl", 2, "HotSpot", "Vendor",
+                "21", 21, "G1", 1L << 30, arm ? 2 : 0, List.of());
+        // ldr w9, [x10, #0xc] or mov r10d, dword ptr [rsi + 0xc].
+        byte[] code = HexFormat.of().parseHex(arm ? "490d40b9" : "448b560c");
+        var method = new MethodRecord(4, BASE, 2, 17, 0, 4, 4, "LList;", "step", "()V",
+                false, new int[0], new int[0], code);
+        var b = ByteBuffer.allocate(2 * MemoryProfile.RECORD_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < 2; i++) {
+            b.putLong(i + 1).putLong(BASE).putLong(0).putLong(arm ? 0x328L : 0x1a51081042L)
+                    .putLong(i == 0 ? 412 : 0).putLong(BASE).putInt(23).putInt(0).putInt(17)
+                    .putInt(MemoryProfile.LOAD | (arm ? MemoryProfile.SPE : 0) | (i == 0 ? MemoryProfile.EXACT : 0))
+                    .putInt(0).putInt(0);
+        }
+        var memory = new MemoryProfile("test", List.of("?"), "lost=2", List.of(method),
+                List.of(), List.of(b.array()));
+        Path file = directory.resolve("memory.rec");
+        RecordingWriter.write(new Recording(environment, List.of(), memory), file);
+        String output = run(0, "mem", file.toString(), "-s", "mem,tlb", "--format", "json");
+        assertTrue(output.contains("\"samples\":2,\"exact\":1"), output);
+        assertTrue(output.contains(arm ? "LLC-miss" : "RAM"), output);
+        assertTrue(output.contains(arm ? "\"ram\":null" : "\"ram\":2"), output);
+        assertTrue(output.contains(arm ? "walk" : "L2-miss"), output);
+        assertTrue(output.contains("\"weighted\":1,\"weight\":412"), output);
+        String profile = run(0, "profile", file.toString(), "List.step", "--mem");
+        assertTrue(profile.contains("No CPU timer samples"), profile);
+        assertTrue(profile.contains(arm ? "n/a RAM" : "1 RAM"), profile);
+        assertTrue(profile.contains("can bias the ranking"), profile);
+        assertTrue(profile.contains(arm ? "ldr w9" : "mov r10d"), profile);
+        assertTrue(profile.contains("1 samples, 1 weighted"), profile);
+        assertTrue(run(0, "hotspots", file.toString()).contains("No compiled method"));
+        assertTrue(run(1, "mem", file.toString(), "-s", "addr").contains("redacted"));
+        var cpu = new MethodRecord(4, BASE, 5, 17, 0, 4, 4, "LList;", "step", "()V",
+                false, new int[]{0}, new int[]{5}, code);
+        var window = new instructive.recording.Window(0, 1, 5, 0, 0, 3, 0, List.of(cpu));
+        Path combined = directory.resolve("combined.rec");
+        RecordingWriter.write(new Recording(environment, List.of(window), memory), combined);
+        assertTrue(run(0, "profile", combined.toString(), "1", "--mem")
+                .contains("5 of 8 samples in this compilation"));
+        assertTrue(run(1, "mem", record(arch).toString()).contains("CPU-only"));
+    }
     // Runs the command, expecting `status`; returns what it printed.
     private static String run(int status, String... args) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();

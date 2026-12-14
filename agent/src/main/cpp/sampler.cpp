@@ -4,6 +4,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <chrono>
 
 #include "ucontext_pc.h"
 
@@ -164,6 +165,13 @@ void JNICALL Sampler::on_compiled_method_load(jvmtiEnv* jvmti, jmethodID method,
     compiled->class_code = class_code;
     compiled->name_code = name_code;
     compiled->signature_code = signature_code;
+    if (auto* fences = sampler->active_fences_.load(std::memory_order_acquire)) {
+        auto& fence = fences->loads[(code_begin >> 5) & 65535];
+        uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        uint64_t old = fence.load();
+        while (old < now && !fence.compare_exchange_weak(old, now)) {}
+    }
     ProfileArena::publish(compiled);
     sampler->compiled_methods_->insert(compiled);
 }
@@ -246,6 +254,7 @@ void JNICALL Sampler::on_thread_start(jvmtiEnv* jvmti, JNIEnv* env, jthread thre
     Sampler* sampler = scope.sampler();
     if (sampler != nullptr) {
         sampler->timer_.thread_started();
+        if (sampler->active_fences_.load(std::memory_order_relaxed)) sampler->memory_threads_changed = true;
     }
 }
 
@@ -254,6 +263,7 @@ void JNICALL Sampler::on_thread_end(jvmtiEnv* jvmti, JNIEnv* env, jthread thread
     Sampler* sampler = scope.sampler();
     if (sampler != nullptr) {
         sampler->timer_.thread_ended();
+        if (sampler->active_fences_.load(std::memory_order_relaxed)) sampler->memory_threads_changed = true;
     }
 }
 
@@ -290,6 +300,15 @@ void Sampler::on_tick(siginfo_t* info, void* ucontext) {
         }
     }
     sampler->kind_counts_[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void Sampler::track_memory(bool active) {
+    if (active && !fences_) fences_ = std::make_unique<Fences>();
+    active_fences_.store(active ? fences_.get() : nullptr, std::memory_order_release);
+}
+
+bool Sampler::memory_valid(uint64_t begin, uint64_t time) const {
+    return time > fences_->loads[(begin >> 5) & 65535].load();
 }
 
 void Sampler::reset_counts() {

@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Map;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -26,6 +27,7 @@ final class RecordingSession {
 
     // While recording: the recorder, the thread ending each window, and the file.
     private static Recorder recorder;
+    private static MemorySession memory;
     private static ScheduledThreadPoolExecutor executor;
     private static Path file;
     // Whether to detach once the recording's time is up.
@@ -49,8 +51,8 @@ final class RecordingSession {
      *     couldn't start
      * @throws IOException if the file couldn't be created
      */
-    static void start(Path file, Duration duration, Duration window, boolean overwrite, boolean detach)
-            throws IOException {
+    static void start(Path file, Duration duration, Duration window, boolean overwrite, boolean detach,
+                      Map<String, String> options) throws IOException {
         if (duration.isNegative() || duration.isZero() || window.isNegative() || window.isZero()) {
             throw new IllegalArgumentException("duration and window must be positive: " + duration + ", " + window);
         }
@@ -58,12 +60,24 @@ final class RecordingSession {
             if (recorder != null) {
                 throw new IllegalStateException("already recording to " + RecordingSession.file);
             }
-            Recorder started = overwrite ? new Recorder(file) : Recorder.create(file);
+            var environment = Recorder.currentEnvironment();
+            Recorder started = null;
             try {
+                // Refuse an unavailable PMU before --force can truncate an existing recording.
+                if (options.containsKey("mem")) {
+                    memory = new MemorySession(options, environment.cpu());
+                }
+                started = new Recorder(file, overwrite, environment);
                 Sampler.start();
-            } catch (RuntimeException e) {
-                started.close();
-                Files.deleteIfExists(file);
+            } catch (IOException | RuntimeException e) {
+                if (memory != null) {
+                    MemorySession.close0();
+                    memory = null;
+                }
+                if (started != null) {
+                    started.close();
+                    Files.deleteIfExists(file);
+                }
                 throw e;
             }
             // Counts from before starting don't belong to the first window.
@@ -76,6 +90,9 @@ final class RecordingSession {
             });
             scheduler.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
             scheduler.setRemoveOnCancelPolicy(true);
+            if (memory != null) {
+                scheduler.scheduleWithFixedDelay(RecordingSession::drainMemory, 20, 20, TimeUnit.MILLISECONDS);
+            }
             long windowNanos = window.toNanos();
             if (windowNanos < duration.toNanos()) {
                 scheduler.scheduleAtFixedRate(RecordingSession::endWindow, windowNanos, windowNanos, TimeUnit.NANOSECONDS);
@@ -121,9 +138,31 @@ final class RecordingSession {
         }
     }
 
+    private static void drainMemory() {
+        synchronized (LOCK) {
+            drainMemory(false);
+        }
+    }
+
+    // Keep the CPU stream and the earlier memory batches usable after a failed drain.
+    private static void drainMemory(boolean stop) {
+        if (memory == null) {
+            return;
+        }
+        try {
+            recorder.drain(memory, stop);
+        } catch (IOException | RuntimeException e) {
+            if (failure == null) {
+                failure = "memory drain failed: " + e;
+            }
+            memory.abort();
+        }
+    }
+
     private static void capture() {
         try {
-            Window window = recorder.capture();
+            // Even after a failed drain, earlier batches can still need their JIT code.
+            Window window = recorder.capture(memory);
             windows++;
             samples += window.compiled() + window.interpreted() + window.stub() + window.nativeCode() + window.unknown();
             compiledSamples += window.compiled();
@@ -163,9 +202,21 @@ final class RecordingSession {
             }
             try {
                 Sampler.stop();
+                drainMemory(true);
                 capture();
+                if (memory != null) {
+                    recorder.finishMemory(memory);
+                }
+            } catch (IOException | RuntimeException e) {
+                if (failure == null) {
+                    failure = "failed to finish sampling: " + e;
+                }
             } finally {
                 try {
+                    if (memory != null) {
+                        MemorySession.close0();
+                        memory = null;
+                    }
                     recorder.close();
                 } catch (IOException | RuntimeException e) {
                     if (failure == null) {

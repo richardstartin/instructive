@@ -26,6 +26,13 @@ public final class RecordingReader {
         }
     }
 
+    /** CPU analysis reads shared code but skips memory sample payloads. */
+    public static Recording readCpu(Path file) throws IOException {
+        try (InputStream in = new BufferedInputStream(Files.newInputStream(file))) {
+            return read(in, false);
+        }
+    }
+
     /**
      * Reads a whole recording from {@code in}, which is left open.
      *
@@ -33,6 +40,10 @@ public final class RecordingReader {
      *     version, is malformed, or is truncated
      */
     public static Recording read(InputStream in) throws IOException {
+        return read(in, true);
+    }
+
+    private static Recording read(InputStream in, boolean retainMemory) throws IOException {
         byte[] magic = in.readNBytes(RecordingFormat.MAGIC.length);
         if (!Arrays.equals(magic, RecordingFormat.MAGIC)) {
             throw new RecordingFormatException("not a recording: no INSTRUCT magic");
@@ -53,11 +64,29 @@ public final class RecordingReader {
         Environment environment = null;
         String[] dictionary = null;
         List<Window> windows = new ArrayList<>();
+        List<MethodRecord> memoryMethods = new ArrayList<>();
+        List<byte[]> batches = new ArrayList<>();
+        MemoryProfile memory = null;
+        boolean seenMemoryInfo = false;
         Map<CompilationKey, byte[]> code = new HashMap<>();
         for (int type; (type = in.read()) >= 0; ) {
             long length = readVarint(in, "section length");
             if (length > Integer.MAX_VALUE - 8) {
                 throw new RecordingFormatException("section 0x" + Integer.toHexString(type) + " too long: " + length);
+            }
+            if (type == RecordingFormat.MEM_BATCH || type == RecordingFormat.MEM_INFO || type == RecordingFormat.MEM_CODE) {
+                if (minor < 2 || dictionary == null || seenMemoryInfo) {
+                    throw new RecordingFormatException("misplaced memory section");
+                }
+                seenMemoryInfo = type == RecordingFormat.MEM_INFO;
+                if (type == RecordingFormat.MEM_BATCH && (length > MemoryProfile.MAX_BATCH
+                        || length % MemoryProfile.RECORD_BYTES != 0)) {
+                    throw new RecordingFormatException("invalid memory batch size");
+                }
+            }
+            if (!retainMemory && (type == RecordingFormat.MEM_BATCH || type == RecordingFormat.MEM_INFO)) {
+                in.skipNBytes(length);
+                continue;
             }
             byte[] payload = in.readNBytes((int) length);
             if (payload.length < length) {
@@ -84,6 +113,31 @@ public final class RecordingReader {
                     Decoder chunk = new Decoder(payload, "CHUNK " + windows.size());
                     windows.add(readChunk(chunk, environment.instructionSizeShift(), dictionary, code));
                 }
+                case RecordingFormat.MEM_BATCH -> batches.add(payload);
+                case RecordingFormat.MEM_CODE -> {
+                    Decoder inCode = new Decoder(payload, "MEM_CODE");
+                    int size = inCode.readInt("methods");
+                    // A later CPU window can refer to this code even when memory analysis is off.
+                    for (int i = 0; i < size; i++) {
+                        MethodRecord method = readMethod(inCode, environment.instructionSizeShift(), dictionary, code);
+                        if (retainMemory) {
+                            memoryMethods.add(method);
+                        }
+                    }
+                    inCode.finish();
+                }
+                case RecordingFormat.MEM_INFO -> {
+                    Decoder info = new Decoder(payload, "MEM_INFO");
+                    String event = info.readString();
+                    String stats = info.readString();
+                    List<String> maps = new ArrayList<>(), scopes = new ArrayList<>();
+                    int count = info.readInt("maps");
+                    for (int i = 0; i < count; i++) maps.add(info.readString());
+                    count = info.readInt("scopes");
+                    for (int i = 0; i < count; i++) scopes.add(info.readString());
+                    info.finish();
+                    memory = new MemoryProfile(event, maps, stats, memoryMethods, scopes, batches);
+                }
                 default -> {
                     // Unknown or experimental: skipped.
                 }
@@ -92,7 +146,10 @@ public final class RecordingReader {
         if (environment == null || dictionary == null) {
             throw new RecordingFormatException("truncated: no " + (environment == null ? "HEADER" : "DICTIONARY"));
         }
-        return new Recording(environment, windows);
+        if (minor == 2 && !seenMemoryInfo) {
+            throw new RecordingFormatException("missing MEM_INFO");
+        }
+        return new Recording(environment, windows, memory);
     }
 
     private static long readVarint(InputStream in, String field) throws IOException {

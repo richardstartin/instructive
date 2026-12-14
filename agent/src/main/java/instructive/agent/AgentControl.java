@@ -65,6 +65,10 @@ public final class AgentControl {
         try {
             switch (command) {
                 case "attach" -> attach();
+                case "events" -> {
+                    attach();
+                    publish(PREFIX + "events", MemorySession.probe());
+                }
                 case "record" -> record(parse(options));
                 case "stop" -> RecordingSession.finish();
                 case "detach" -> detach();
@@ -113,7 +117,7 @@ public final class AgentControl {
         Duration duration = millis(options, "duration", null);
         Duration window = millis(options, "window", DEFAULT_WINDOW);
         RecordingSession.start(path, duration, window, Boolean.parseBoolean(options.get("overwrite")),
-                Boolean.parseBoolean(options.get("detach")));
+                Boolean.parseBoolean(options.get("detach")), options);
     }
 
     private static Duration millis(Map<String, String> options, String name, Duration fallback) {

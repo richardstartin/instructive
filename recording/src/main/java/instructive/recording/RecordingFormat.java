@@ -11,10 +11,14 @@ public final class RecordingFormat {
     public static final int MAJOR_VERSION = 1;
 
     /**
-     * The minor version written; readers read this one and earlier. 1 added the CPU's
-     * identification and name to the HEADER.
+     * Highest supported minor version. CPU-only writers use 1 (CPU identification
+     * and name in HEADER). Version 2 adds an optional memory stream.
      */
-    public static final int MINOR_VERSION = 1;
+    public static final int MINOR_VERSION = 2;
+
+    static final int MEM_BATCH = 0x04;
+    static final int MEM_CODE = 0x05;
+    static final int MEM_INFO = 0x06;
 
     static final int HEADER = 0x01;
     static final int DICTIONARY = 0x02;
