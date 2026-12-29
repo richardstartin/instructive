@@ -30,8 +30,8 @@ import java.util.function.ToLongFunction;
  *       the next iteration a load of the same location, with store forwarding on the cycle
  *       (a field updated every iteration across a call). These are reported at any length
  *       of at least {@code minimumMemoryRecurrenceLength}, since the forwarding alone costs
- *       several cycles an iteration; not through a frame slot (a spill, which
- *       {@link RegisterSpillRule} reports), memory addressed from a register the runtime keeps
+ *       several cycles an iteration; never through a frame slot (a spill, which
+ *       {@link RegisterSpillRule} reports, and which the graph doesn't follow), memory addressed from a register the runtime keeps
  *       its own structures in (the thread's TLAB top: {@link AllocationInLoopRule}'s), an
  *       atomic update ({@link FetchInLoopRule}'s), or a value copied unchanged (a field
  *       assigned to itself);
@@ -40,8 +40,8 @@ import java.util.function.ToLongFunction;
  *       {@linkplain DependencyChain.CarriedMemory#indexed() indexed}, unless a certain
  *       recurrence covers them;</li>
  *   <li>maximal straight-line chains (ones no later instruction extends) of at least
- *       {@code minimumChainLength} instructions, following a spilled value through its
- *       frame slot to its reload. A chain entirely in a reported recurrence, such as a
+ *       {@code minimumChainLength} instructions, through registers only: a chain isn't
+ *       traced from a spill to its reload. A chain entirely in a reported recurrence, such as a
  *       chain from the first element's load into the cycle, is left out.</li>
  * </ul>
  * Findings come hottest first, by {@link DependencyChain#samples()}, then by critical path.

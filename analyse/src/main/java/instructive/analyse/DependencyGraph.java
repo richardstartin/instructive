@@ -47,12 +47,12 @@ import java.util.Set;
  * <p>Built {@linkplain #of(ControlFlowGraph, RegisterModel, MemoryLocations, boolean) with
  * memory}, a store and a load of the same {@link MemoryLocations location} are a
  * dependency too: a value carried round a loop through memory (a field updated across a
- * call, a slot, {@code hist[x]++}) closes a recurrence like one carried in a register, with
+ * call, {@code hist[x]++}) closes a recurrence like one carried in a register, with
  * store forwarding on its cycle. These dependencies are kept apart from register ones
  * ({@link #memoryDependencies} and {@link #loopCarriedMemoryDependencies}).
  * {@link #dependencies} and {@link #loopCarriedDependencies}
- * are registers' alone, while recurrences follow both. Straight-line chains also follow
- * a spilled register's value through its frame slot to its reload.
+ * are registers' alone, while recurrences follow both. Frame slots (spills) are never
+ * locations here: no dependency, chain or recurrence is traced from a spill to its reload.
  */
 public final class DependencyGraph {
 
@@ -322,16 +322,15 @@ public final class DependencyGraph {
         this.chainLength = new int[size];
         this.longest = new int[size];
         this.extended = new boolean[size];
-        chains(controlFlow, order, positionOf, dependencies, null, chainLength, longest, extended);
+        chains(controlFlow, order, positionOf, dependencies, chainLength, longest, extended);
     }
 
     /**
      * {@code registers}' graph with dependencies through {@code memory}'s locations added.
      * Everything through registers alone (dependencies, stores' dependencies, carried
      * writers) is the same as {@code registers}', so it is shared, not rebuilt; only the
-     * locations' reaching definitions are solved. Straight-line chains are shared too
-     * unless a load reads a frame slot a store reaches within the iteration: chains follow
-     * a spilled value through its slot to its reload, so then they are found again.
+     * locations' reaching definitions are solved, frame slots left out, so straight-line
+     * chains are shared too.
      */
     private DependencyGraph(DependencyGraph registers, RegisterFlow registerFlow, MemoryLocations memory,
             boolean indexed) {
@@ -353,8 +352,8 @@ public final class DependencyGraph {
         String[][] locationWrites = new String[size][];
         boolean[] known = new boolean[size];
         for (int i = 0; i < size; i++) {
-            locationReads[i] = sortedDistinct(memory.loads(i, indexed));
-            locationWrites[i] = distinct(memory.stores(i, indexed));
+            locationReads[i] = sortedDistinct(withoutFrame(memory, memory.loads(i, indexed)));
+            locationWrites[i] = distinct(withoutFrame(memory, memory.stores(i, indexed)));
             known[i] = usage[i].known();
         }
         ReachingDefinitions locations = ReachingDefinitions.ofNames(controlFlow, known, locationReads, locationWrites,
@@ -364,16 +363,12 @@ public final class DependencyGraph {
         ReachingDefinitions registerDefinitions = registerFlow.definitions;
         Relation.Builder memoryWriters = new Relation.Builder(size, registerFlow.scratch);
         Relation.Builder indexedWriters = new Relation.Builder(size, registerFlow.scratch);
-        // Each instruction's within-iteration writers of the frame slots it loads.
-        Relation.Builder frameWriters = new Relation.Builder(size, registerFlow.scratch);
-        boolean framesReached = false;
         CarriedBuilder carriedHere = new CarriedBuilder(size, registerFlow.scratch);
         for (int i = 0; i < size; i++) {
             String[] here = locationReads[i];
             if (here.length == 0) {
                 memoryWriters.endRow();
                 indexedWriters.endRow();
-                frameWriters.endRow();
                 carriedHere.addRow(registers.carried, i);
                 carriedHere.writers.endRow();
                 continue;
@@ -381,15 +376,10 @@ public final class DependencyGraph {
             for (int b = 0; b < here.length; b++) {
                 int q = locations.slot(i, b);
                 boolean isIndexed = MemoryLocations.isIndexed(here[b]);
-                boolean frame = !isIndexed && memory.isFrame(here[b]);
                 for (int k = locationForward.start(q), e = locationForward.end(q); k < e; k++) {
                     memoryWriters.add(locationForward.value(k));
                     if (isIndexed) {
                         indexedWriters.add(locationForward.value(k));
-                    }
-                    if (frame) {
-                        frameWriters.add(locationForward.value(k));
-                        framesReached = true;
                     }
                 }
             }
@@ -397,8 +387,6 @@ public final class DependencyGraph {
             memoryWriters.endRow();
             indexedWriters.sortRow();
             indexedWriters.endRow();
-            frameWriters.sortRow();
-            frameWriters.endRow();
             // Carried dependencies of the registers and locations read, in the order of
             // their names, as one list (no location is a register).
             String[] registerReads = registerFlow.reads[i];
@@ -419,29 +407,19 @@ public final class DependencyGraph {
         this.memoryDependencies = memoryWriters.build();
         this.indexedDependencies = indexedWriters.build();
         this.carried = carriedHere.build();
-        if (!framesReached) {
-            this.chainLength = registers.chainLength;
-            this.longest = registers.longest;
-            this.extended = registers.extended;
-        } else {
-            this.chainLength = new int[size];
-            this.longest = new int[size];
-            this.extended = new boolean[size];
-            chains(controlFlow, order, positionOf, dependencies, frameWriters.build(), chainLength, longest, extended);
-        }
+        this.chainLength = registers.chainLength;
+        this.longest = registers.longest;
+        this.extended = registers.extended;
     }
 
     // Each instruction's longest straight-line chain in topological `order`: the chain of its
-    // longest writer (through `dependencies`, and `frameWriters` if not null: stores of the
-    // frame slots it loads) in its own innermost loop, latest of equals, plus itself.
+    // longest writer (through `dependencies`) in its own innermost loop, latest of equals,
+    // plus itself.
     private static void chains(ControlFlowGraph controlFlow, int[] order, int[] positionOf, Relation dependencies,
-            Relation frameWriters, int[] chainLength, int[] longest, boolean[] extended) {
+            int[] chainLength, int[] longest, boolean[] extended) {
         for (int i : order) {
             int loop = controlFlow.innermostLoop(controlFlow.blockOf(i));
             int best = longestWriter(controlFlow, loop, dependencies, i, -1, chainLength, positionOf);
-            if (frameWriters != null) {
-                best = longestWriter(controlFlow, loop, frameWriters, i, best, chainLength, positionOf);
-            }
             chainLength[i] = best < 0 ? 1 : chainLength[best] + 1;
             longest[i] = best;
         }
@@ -472,6 +450,28 @@ public final class DependencyGraph {
     private static final int[] NONE = new int[0];
 
     // The distinct names, sorted: the array itself if it is already (most have one name).
+    // `names` without frame slots: a spill and its reload are the register allocator's
+    // traffic, not the program's, so no dependency is traced through a slot.
+    private static String[] withoutFrame(MemoryLocations memory, String[] names) {
+        int frames = 0;
+        for (String name : names) {
+            if (memory.isFrame(name)) {
+                frames++;
+            }
+        }
+        if (frames == 0) {
+            return names;
+        }
+        String[] kept = new String[names.length - frames];
+        int n = 0;
+        for (String name : names) {
+            if (!memory.isFrame(name)) {
+                kept[n++] = name;
+            }
+        }
+        return kept;
+    }
+
     private static String[] sortedDistinct(String[] names) {
         if (names.length == 0) {
             return NO_LOCATIONS;
@@ -789,8 +789,8 @@ public final class DependencyGraph {
     }
 
     /**
-     * The register the location a memory recurrence is carried through is addressed from
-     * ({@code sp} for a spill slot); empty for a register's recurrence, or a location
+     * The register the location a memory recurrence is carried through is addressed from;
+     * empty for a register's recurrence, or a location
      * addressed from a loaded pointer.
      */
     public Optional<String> carrierRoot(Recurrence recurrence) {
