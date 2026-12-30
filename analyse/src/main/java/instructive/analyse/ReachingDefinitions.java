@@ -24,8 +24,9 @@ final class ReachingDefinitions {
     private static final int[] NONE = new int[0];
     // Each read's writers, as rows of slots: instruction i's read r is slot readStart[i] + r.
     private final int[] readStart;
-    private final Relation all;
-    private final Relation forward;
+    // Solved when first asked: users of forwardWithin/allWithin need neither.
+    private Relation all;
+    private Relation forward;
     // Each name's number (-1 for a name with none); each instruction's written names.
     private final ToIntFunction<String> ids;
     private final int[][] writtenIds;
@@ -230,11 +231,6 @@ final class ReachingDefinitions {
         // one to work in.
         int words = (total + 63) >>> 6;
         int cells = blocks.size() * words;
-        long[] work = scratch.bits(words);
-        all = solve(controlFlow, effects, known, readIds, writtenIds, writeStart, definitions, start, instruction,
-                memory, frameIds, false, null, words, readStart[size], scratch.blockBits(cells), work, scratch);
-        forward = solve(controlFlow, effects, known, readIds, writtenIds, writeStart, definitions, start, instruction,
-                memory, frameIds, true, null, words, readStart[size], scratch.blockBits(cells), work, scratch);
         this.controlFlow = controlFlow;
         this.effects = effects;
         this.known = known;
@@ -256,9 +252,22 @@ final class ReachingDefinitions {
      * definitions reach it without leaving them. Rows of reads outside are of no use.
      */
     Relation forwardWithin(BitSet blocks) {
+        return solve(true, blocks);
+    }
+
+    /**
+     * As {@link #all}, along paths through {@code blocks} alone, as {@link #forwardWithin}
+     * has them, retreating edges included: a definition may reach a read round a loop.
+     */
+    Relation allWithin(BitSet blocks) {
+        return solve(false, blocks);
+    }
+
+    // Solves along forward edges only or round loops too, through `blocks` alone if not null.
+    private Relation solve(boolean forwardOnly, BitSet blocks) {
         int cells = controlFlow.blocks().size() * words;
         return solve(controlFlow, effects, known, readIds, writtenIds, writeStart, definitions, start, instruction,
-                memory, frameIds, true, blocks, words, readStart[readIds.length], scratch.blockBits(cells),
+                memory, frameIds, forwardOnly, blocks, words, readStart[readIds.length], scratch.blockBits(cells),
                 scratch.bits(words), scratch);
     }
 
@@ -294,6 +303,9 @@ final class ReachingDefinitions {
 
     /** The writers reaching each read, by {@linkplain #slot slot}, ascending. */
     Relation all() {
+        if (all == null) {
+            all = solve(false, null);
+        }
         return all;
     }
 
@@ -302,6 +314,9 @@ final class ReachingDefinitions {
      * is part of the same row of {@link #all}, so equal to it when as long.
      */
     Relation forward() {
+        if (forward == null) {
+            forward = solve(true, null);
+        }
         return forward;
     }
 

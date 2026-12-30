@@ -148,6 +148,7 @@ model and the samples per instruction, and returns its findings hottest first.
 | `LowIpcRule` | methods whose hot code (the region `gantt` draws) issues fewer than 2 instructions a cycle on a model of the core the profile was taken on | [Finding low IPC](#finding-low-ipc) |
 | `NotEntrantRule` | compiled code HotSpot had made not entrant when the agent copied it: a C1 compilation a higher tier replaced, or C2 code deoptimised, shown as it was before it was marked | [Finding code made not entrant](#finding-code-made-not-entrant) |
 | `RegisterSpillRule` | hot loops whose values don't fit in registers: spilled to the stack, or parked in floating point registers nothing floating point uses, because of register pressure or a call in the loop | [Finding register spills](#finding-register-spills) |
+| `StackSpillRule` | values spilled to stack slots whose reloads, and the instructions depending on them, hold a large share of the samples, with the slot's offset and why: register pressure, or a value kept across a call | [Finding stack spills where the samples land](#finding-stack-spills-where-the-samples-land) |
 | `PrePostLoopRule` | vectorised loops with more than 10% of their samples in the scalar pre-loop and the post-loops C2 compiles around them: trip counts too short for the vector code | [Finding short vectorised loops](#finding-short-vectorised-loops) |
 
 ## Finding long dependency chains
@@ -3001,6 +3002,92 @@ found.get(0).edgeSamples();   // 49 of totalSamples() 77
 Every vectorised listing recorded, AArch64 (NEON and SVE) and x86-64, has one pre-loop
 before its main loop and its post-loops after it. On x86-64 there's no short-array
 recording: the rule is tested on `x86/add.tsv` with samples moved into its post-loop.
+
+## Finding stack spills where the samples land
+
+`RegisterSpillRule` looks at a hot loop as a whole. `StackSpillRule` looks at each spill:
+it traces every reload of a stack slot back to the stores that reach it, and reports a
+spill when the samples on its reloads and on the instructions depending on them (up to 4
+dependencies on) are at least 5% of the method's. A reload's consumers wait for it, so if
+the reload stalls (its store not yet forwarded, the slot's cache line gone), the samples
+land on the reload and on what waits for it. That makes the spill a potential cause of
+those samples, and the finding says where to look: which register was spilled, at which
+stack offset, which reloads have the samples, and why the value was spilled.
+
+The reason is the register allocator's:
+
+- **register pressure:** no call comes between the spill and a reload, so more values were
+  live there than there were registers;
+- **a call:** every way from the spill to its reloads goes through a call, and compiled
+  code keeps nothing in registers across a call, so the value was kept in the frame. The
+  finding names the first call on the way.
+
+`ClassType.contains` in javac (`perf/javac.rec`, M2, JDK 25) loads the receiver's class
+word at `+0x88`, makes a megamorphic call at `+0xb0`, then compares the class word with a
+constant at `+0xe4`. The class word is kept in `[sp, #0x8]` across the call:
+
+```
+$ instructive profile javac.rec 'Type$ClassType.contains' --range 0x88-0xf0
+  offset    instruction                      lat  rtput    count        %
+  +0x88     ldr w17, [x15, #0x8]               4   0.50       22   13.66%
+  +0x8c     b.ne 0x1153fd578 <+0x3f8>          0   0.50
+  +0x90     mov x2, x15                        2   1.00
+  +0x94     str w17, [sp, #0x8]                4   0.50
+  ...
+  +0xb0     bl 0x114e120a0                     0   0.50       25   15.53%
+  ...
+  +0xe0     ldr w12, [sp, #0x8]                4   0.50       12    7.45%
+  +0xe4     cmp w12, w11                       2   1.00
+```
+
+```
+   StackSpill: x17 spilled to the stack at offset 0x8 (4 bytes) at +0x94, +0x4d0 (kept across the call
+   at +0xb0 bl 0x114e120a0), reloaded at +0xe0 ldr (12): 12 samples (7% of the method's) on the reloads
+   and the instructions within 4 dependencies of them
+```
+
+The same slot is also stored at `+0x4d0`, on another way to the reload. Spills of one slot
+that reach a common reload (transitively) are one finding, with every spill listed: the value
+stored on each way to its reloads, as when a slot is stored before a loop and again in each
+iteration. In `addWithCallInCondition`, an uninlined
+call in a loop's condition (`sve/addWithCallInCondition-usesve0.tsv`), the output array kept
+in `[sp, #0x10]` across the call and reloaded each iteration has 215 of the method's 1,740
+samples (12%) on its reload and the address arithmetic depending on it.
+
+What the samples near a reload are counted from:
+
+- **Pairs along the taken paths:** spills and reloads are paired along the paths the
+  samples show are taken (as straight-line chains are, see
+  [Finding long dependency chains](#finding-long-dependency-chains)), round loops too. So a
+  value spilled before a loop and reloaded in every iteration is paired, as is a value
+  spilled at the end of one iteration and reloaded in the next. C2 rotates loops, so a
+  loop's block of reloads may be entered only round the back-edge, with what reads them in
+  the next iteration.
+- **Dependents:** an instruction depending on a reload is counted only in the reload's own
+  innermost loop, since a loop the value goes on into has samples of its own work. A
+  dependent that loads (an address computed from the value, or x86 arithmetic with a load
+  folded in) is neither counted nor followed: a sample lands on the instruction that is
+  stalled, so a dependent load's samples are its own load's.
+- **Slots:** a slot is the bytes at a constant offset from the stack pointer, compared byte
+  by byte across the whole method. An instruction that moves the stack pointer otherwise
+  (the prologue's `sub sp`), or stores to the stack at an offset that can't be told, ends
+  every slot. A push and its pop (a call into the VM saving registers,
+  `stp x1, x3, [sp, #-0x50]!` ... `ldp x1, x3, [sp], #0x50`), the accesses between them,
+  and the frame record (`stp x29, x30`) aren't spills.
+
+The samples near a reload may still be its dependents' own work, which is why the finding
+is a potential cause, not a measured cost. Most spills share a loop's cost with many others:
+in `register-pressure.tsv`'s 36 accumulators each spill has about 5% of the samples, and
+only one reaches the threshold. `RegisterSpillRule` reports that loop as a whole.
+
+```java
+List<StackSpill> found = new StackSpillRule(new Aarch64FrameModel()).apply(code, registers, samples);
+found.get(0).spills();               // +0x94 str w17, [sp, #0x8], +0x4d0 str w17, [sp, #0x8]
+found.get(0).slot();                 // StackSlot[offset=8, length=4]
+found.get(0).reason();               // CALL
+found.get(0).call();                 // +0xb0 bl ...
+found.get(0).reloads().get(0);       // +0xe0 ldr w12, [sp, #0x8], its dependents and samples
+```
 
 ## Using it
 

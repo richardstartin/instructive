@@ -24,6 +24,11 @@ public final class Aarch64FrameModel implements FrameModel {
     }
 
     @Override
+    public Optional<String> linkRegister() {
+        return Optional.of("x30");
+    }
+
+    @Override
     public String threadRegister() {
         return "x28";
     }

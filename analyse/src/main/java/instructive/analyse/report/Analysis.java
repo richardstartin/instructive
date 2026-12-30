@@ -52,6 +52,8 @@ import instructive.analyse.NotUnrolledLoopRule;
 import instructive.analyse.PointerChase;
 import instructive.analyse.PointerChasingRule;
 import instructive.analyse.SlowInstructionRule;
+import instructive.analyse.StackSpill;
+import instructive.analyse.StackSpillRule;
 import instructive.analyse.SlowInstructions;
 import instructive.analyse.UnpredictableBranchRule;
 import instructive.analyse.UnpredictableBranches;
@@ -461,6 +463,8 @@ public final class Analysis {
                 PrePostLoops::edgeSamples, describe::prePost, PrePostLoops::instructions);
         add(findings, "RegisterSpill", new RegisterSpillRule(frames, spillMoves).apply(graphs, samples),
                 RegisterSpills::spillSamples, describe::spills, RegisterSpills::instructions);
+        add(findings, "StackSpill", new StackSpillRule(frames).apply(graphs, samples),
+                StackSpill::samples, found -> describe.stackSpill(found, method.count()), StackSpill::instructions);
         add(findings, "SlowInstruction", new SlowInstructionRule(microarchitecture.costs()).apply(graphs,
                 samples), SlowInstructions::slowSamples, describe::slow,
                 found -> found.instructions().stream().map(SlowInstructions.Slow::instruction).toList());
@@ -729,6 +733,12 @@ public final class Analysis {
                 + "convention's saves and restores, aren't counted); costly when the spills "
                 + "take a large share of the loop's samples or sit on the cycle each iteration waits for (a "
                 + "store-to-load round trip through a stack slot, or moves out and back)");
+        rules.put("StackSpill", "a register's value C2 stored to a stack slot (a spill) and loaded back (a "
+                + "reload) where the samples land: the reload and the instructions depending on it, a few "
+                + "dependencies on, hold a large share of the method's samples, so waiting for the reload may be "
+                + "the cost; spilled for register pressure (no call between the spill and the reload: more values "
+                + "live there than registers) or kept across a call (compiled code keeps nothing in registers "
+                + "across one); samples on a dependent may be its own work, so it is a potential cause");
         rules.put("SlowInstruction", "instructions costing far more than those around them on the recording's core "
                 + "(division, square root, some shuffles), with where their samples land and what bounds the loop: "
                 + "its carried cycle's latency, or the execution unit they occupy (LLVM's model of the core)");
@@ -876,6 +886,30 @@ public final class Analysis {
                             + "the instruction after each%s",
                     offset(found.loopHeader()), found.loopSamples(), String.join(", ", parts), cause,
                     found.spillSamples(), percent(found.spillSamples(), found.loopSamples()), carried);
+        }
+
+        String stackSpill(StackSpill found, long methodSamples) {
+            String registers = String.join(", ", found.registers());
+            String reason = found.reason() == StackSpill.Reason.REGISTER_PRESSURE
+                    ? "register pressure: no call comes between it and a reload"
+                    : found.call().map(call -> "kept across the call at " + at(call) + " " + call.text())
+                            .orElse("kept across a call");
+            List<String> reloads = new ArrayList<>();
+            for (StackSpill.Reload reload : found.reloads()) {
+                if (reloads.size() == 3) {
+                    reloads.add("... (" + found.reloads().size() + " in all)");
+                    break;
+                }
+                reloads.add(String.format(Locale.ROOT, "%s %s (%d)", at(reload.reload()), reload.reload().mnemonic(),
+                        reload.samples()));
+            }
+            String spills = found.spills().stream().map(this::at).collect(Collectors.joining(", "));
+            return String.format(Locale.ROOT, "%s spilled to the stack at offset 0x%x (%d bytes) at %s (%s), reloaded "
+                            + "at %s: %d samples (%s of the method's) on the reloads and the instructions within %d "
+                            + "dependencies of them",
+                    registers, found.slot().offset(), found.slot().length(), spills, reason,
+                    String.join(", ", reloads), found.samples(), percent(found.samples(), methodSamples),
+                    found.dependentSteps());
         }
 
         String notEntrant(NotEntrant found, MethodRecord method) {
