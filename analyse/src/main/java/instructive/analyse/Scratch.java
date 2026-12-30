@@ -12,20 +12,28 @@ public final class Scratch {
     /** Empty buffers, grown as used. */
     public Scratch() {}
 
-    private long[] blockBits = new long[0];
+    private long[][] blockRows = new long[0][];
     private long[] bits = new long[0];
 
     /**
-     * At least {@code length} words for one bit set per block of a solve, the first
-     * {@code length} zero; valid until the next call.
+     * One bit set per block of a solve, each an array of its own: at least
+     * {@code count} rows of at least {@code words} words, their first {@code words} zero;
+     * valid until the next call. Rows of their own let loops over two rows index both alike,
+     * which C2 vectorises (it doesn't when one is at an offset in a shared array).
      */
-    long[] blockBits(int length) {
-        if (blockBits.length < length) {
-            blockBits = new long[Math.max(length, blockBits.length + (blockBits.length >> 1))];
-        } else {
-            java.util.Arrays.fill(blockBits, 0, length, 0);
+    long[][] blockRows(int count, int words) {
+        if (blockRows.length < count) {
+            blockRows = java.util.Arrays.copyOf(blockRows, Math.max(count, blockRows.length + (blockRows.length >> 1)));
         }
-        return blockBits;
+        for (int b = 0; b < count; b++) {
+            long[] row = blockRows[b];
+            if (row == null || row.length < words) {
+                blockRows[b] = new long[Math.max(words, row == null ? 0 : row.length + (row.length >> 1))];
+            } else {
+                java.util.Arrays.fill(row, 0, words, 0);
+            }
+        }
+        return blockRows;
     }
 
     // Int buffers lent to builders, several at once: a stack.

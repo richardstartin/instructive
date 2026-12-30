@@ -230,7 +230,6 @@ final class ReachingDefinitions {
         // Bit sets of definitions as words: the blocks' exits, a row each in one matrix, and
         // one to work in.
         int words = (total + 63) >>> 6;
-        int cells = blocks.size() * words;
         this.controlFlow = controlFlow;
         this.effects = effects;
         this.known = known;
@@ -265,9 +264,8 @@ final class ReachingDefinitions {
 
     // Solves along forward edges only or round loops too, through `blocks` alone if not null.
     private Relation solve(boolean forwardOnly, BitSet blocks) {
-        int cells = controlFlow.blocks().size() * words;
         return solve(controlFlow, effects, known, readIds, writtenIds, writeStart, definitions, start, instruction,
-                memory, frameIds, forwardOnly, blocks, words, readStart[readIds.length], scratch.blockBits(cells),
+                memory, frameIds, forwardOnly, blocks, words, readStart[readIds.length], scratch.blockRows(controlFlow.blocks().size(), words),
                 scratch.bits(words), scratch);
     }
 
@@ -324,7 +322,7 @@ final class ReachingDefinitions {
     // exits (rows of `out`, `words` long; without retreating edges if forwardOnly; only
     // predecessors in `within`, unless it is null).
     private static void entry(ControlFlowGraph controlFlow, List<ControlFlowGraph.BasicBlock> blocks, int block,
-            long[] out, int words, boolean forwardOnly, BitSet within, long[] into) {
+            long[][] out, int words, boolean forwardOnly, BitSet within, long[] into) {
         java.util.Arrays.fill(into, 0, words, 0);
         int[] predecessors = blocks.get(block).predecessors();
         for (int p = 0, n = predecessors.length; p < n; p++) {
@@ -333,9 +331,18 @@ final class ReachingDefinitions {
                     || within != null && !within.get(predecessor)) {
                 continue;
             }
-            for (int w = 0, row = predecessor * words; w < words; w++) {
-                into[w] |= out[row + w];
-            }
+            or(into, out[predecessor], words);
+        }
+    }
+
+    // into |= from, over the first `words` words (both have at least so many). A method of
+    // its own, bounded by both lengths, so that C2 vectorises it: with no range check left
+    // to hoist it needs no loop predicates, which it stops using once one has failed (a
+    // trap) in the method holding the loop, and then left this loop scalar.
+    private static void or(long[] into, long[] from, int words) {
+        int n = Math.min(words, Math.min(into.length, from.length));
+        for (int w = 0; w < n; w++) {
+            into[w] |= from[w];
         }
     }
 
@@ -399,8 +406,18 @@ final class ReachingDefinitions {
 
     private static Relation solve(ControlFlowGraph controlFlow, Effects effects, boolean[] known,
             int[][] readIds, int[][] writtenIds, int[] writeStart, int[] definitions, int[] start, int[] instruction,
-            MemoryLocations memory, int[] frameIds, boolean forwardOnly, BitSet within, int words, int slots, long[] out,
+            MemoryLocations memory, int[] frameIds, boolean forwardOnly, BitSet within, int words, int slots, long[][] out,
             long[] exit, Scratch scratch) {
+        fixpoint(controlFlow, effects, forwardOnly, within, words, start, out, exit);
+        return writers(controlFlow, known, readIds, writtenIds, writeStart, definitions, start, instruction, memory,
+                frameIds, forwardOnly, within, words, slots, out, exit, scratch);
+    }
+
+    // Solves for each block's exit, into `out`'s rows (empty when called), working in `exit`.
+    // Apart from writers, so that the loops over rows compile in a small unit: inlined into
+    // the whole of the solve, C2 left the union of predecessors' rows scalar.
+    private static void fixpoint(ControlFlowGraph controlFlow, Effects effects, boolean forwardOnly, BitSet within,
+            int words, int[] start, long[][] out, long[] exit) {
         List<ControlFlowGraph.BasicBlock> blocks = controlFlow.blocks();
         int count = blocks.size();
         // Only each block's exit is kept (`out`'s rows, empty): its entry is the union of its
@@ -424,9 +441,8 @@ final class ReachingDefinitions {
                 }
                 entry(controlFlow, blocks, block, out, words, forwardOnly, within, exit);
                 effects.apply(block, exit, words, start);
-                int row = block * words;
-                if (java.util.Arrays.mismatch(exit, 0, words, out, row, row + words) >= 0) {
-                    System.arraycopy(exit, 0, out, row, words);
+                if (java.util.Arrays.mismatch(exit, 0, words, out[block], 0, words) >= 0) {
+                    System.arraycopy(exit, 0, out[block], 0, words);
                     changed = true;
                     for (int successor : blocks.get(block).successors()) {
                         dirty[successor] = true;
@@ -440,6 +456,14 @@ final class ReachingDefinitions {
                 break;
             }
         }
+    }
+
+    // Each read's writers, given each block's exit (`out`'s rows), working in `exit`.
+    private static Relation writers(ControlFlowGraph controlFlow, boolean[] known, int[][] readIds,
+            int[][] writtenIds, int[] writeStart, int[] definitions, int[] start, int[] instruction,
+            MemoryLocations memory, int[] frameIds, boolean forwardOnly, BitSet within, int words, int slots,
+            long[][] out, long[] exit, Scratch scratch) {
+        List<ControlFlowGraph.BasicBlock> blocks = controlFlow.blocks();
         // Each read's writers. Within a block, a read of a name the block has written has
         // the last of those writes as its one writer, and after an instruction of unknown
         // usage a name not written since has none; only reads before those need the
