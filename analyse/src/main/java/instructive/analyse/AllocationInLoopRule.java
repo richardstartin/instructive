@@ -39,8 +39,7 @@ import java.util.function.ToLongFunction;
  *
  * <p>Each allocation belongs to the smallest natural loop containing it. If none does,
  * it belongs to the cycle containing it: a loop entered at more than one place, as when
- * C2 enters a rotated loop in its middle and the control flow graph also lets an
- * uncommon trap's call fall through into it (calls are assumed to return). Its header is
+ * C2 enters a rotated loop in its middle and another path enters it too. Its header is
  * then its first block entered from outside. A loop is reported if it has at least
  * {@code minimumShare} of the method's samples, or always without samples. An allocation on a path the loop rarely takes is reported too; its
  * samples, on its fast path and initialisation and the instruction after each, show how
@@ -100,8 +99,7 @@ public final class AllocationInLoopRule {
         List<ControlFlowGraph.Loop> loops = controlFlow.loops();
         List<BitSet> bodies = graphs.loopBodies();
 
-        // Cycles that aren't natural loops: entered at more than one place, which happens
-        // when the control flow graph lets an uncommon trap's call fall through into a loop.
+        // Cycles that aren't natural loops: entered at more than one place.
         List<BitSet> cycles = graphs.cycles();
 
         // Each allocation in the smallest natural loop containing it, or else the cycle.
@@ -315,8 +313,8 @@ public final class AllocationInLoopRule {
 
         // The instructions in the body that may compute `register`'s value at `user`, in
         // this iteration or from the one before, each with the moves on the way. More than
-        // one can reach where the control flow graph lets an uncommon trap's call fall
-        // through; the callers pick the one with the shape they need.
+        // one can reach (when uncommon traps' calls fell through, they joined other paths'
+        // definitions); the callers pick the one with the shape they need.
         private Roots roots(int user, String register) {
             return cache.get(user, register, r -> {
                 Roots roots = new Roots();

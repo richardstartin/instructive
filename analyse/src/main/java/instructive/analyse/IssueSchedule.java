@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.IntPredicate;
 
 /**
  * When each instruction of a region (one iteration of a loop, or the method from its
@@ -587,27 +588,48 @@ public final class IssueSchedule {
     }
 
     /**
-     * The index of the innermost loop with most samples, or -1 if no loop has any.
+     * The share of a loop's samples under which a loop nested in it counts as cold: the
+     * outer loop is then treated as innermost ({@link #hottestLoop}).
+     */
+    static final double COLD_NESTED_SHARE = 0.1;
+
+    /**
+     * The index of the innermost loop with most samples, or -1 if no loop has any. A loop
+     * whose nested loops are cold (each under {@link #COLD_NESTED_SHARE} of its samples)
+     * counts as innermost: a hot loop may hold a rarely run one, as a Snappy decoder's loop
+     * holds a copy loop it seldom takes.
      */
     public static int hottestLoop(ControlFlowGraph controlFlow, long[] samples) {
-        int best = -1;
-        long bestSamples = 0;
-        for (int loop = 0; loop < controlFlow.loops().size(); loop++) {
-            ControlFlowGraph.Loop l = controlFlow.loops().get(loop);
-            boolean innermost = true;
-            for (int b = l.blocks().nextSetBit(0); b >= 0 && innermost; b = l.blocks().nextSetBit(b + 1)) {
-                innermost = controlFlow.innermostLoop(b) == loop || controlFlow.innermostLoop(b) < 0;
-            }
-            long total = 0;
-            for (int b = l.blocks().nextSetBit(0); b >= 0; b = l.blocks().nextSetBit(b + 1)) {
+        return hottestLoop(controlFlow, samples, loop -> true);
+    }
+
+    /** {@link #hottestLoop}, among the loops {@code considered} and nested in them. */
+    static int hottestLoop(ControlFlowGraph controlFlow, long[] samples, IntPredicate considered) {
+        List<ControlFlowGraph.Loop> loops = controlFlow.loops();
+        long[] totals = new long[loops.size()];
+        for (int loop = 0; loop < loops.size(); loop++) {
+            BitSet blocks = loops.get(loop).blocks();
+            for (int b = blocks.nextSetBit(0); b >= 0; b = blocks.nextSetBit(b + 1)) {
                 ControlFlowGraph.BasicBlock block = controlFlow.blocks().get(b);
                 for (int i = block.start(); i < block.end(); i++) {
-                    total += samples[i];
+                    totals[loop] += samples[i];
                 }
             }
-            if (innermost && total > bestSamples) {
+        }
+        int best = -1;
+        for (int loop = 0; loop < loops.size(); loop++) {
+            if (!considered.test(loop) || totals[loop] == 0 || best >= 0 && totals[loop] <= totals[best]) {
+                continue;
+            }
+            boolean innermost = true;
+            for (int other = 0; other < loops.size() && innermost; other++) {
+                innermost = other == loop || !considered.test(other)
+                        || loops.get(other).header() == loops.get(loop).header()
+                        || !loops.get(loop).blocks().get(loops.get(other).header())
+                        || totals[other] < COLD_NESTED_SHARE * totals[loop];
+            }
+            if (innermost) {
                 best = loop;
-                bestSamples = total;
             }
         }
         return best;

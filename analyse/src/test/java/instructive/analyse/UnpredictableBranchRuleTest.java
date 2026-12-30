@@ -115,7 +115,8 @@ class UnpredictableBranchRuleTest {
         UnpredictableBranches loop = loops.get(0);
         assertEquals(BASE + 0x3ec, loop.loopHeader());
         assertEquals(2137, loop.samples());
-        assertEquals(691, loop.landingSamples());
+        // Not +0x564's range check: it branches to an uncommon trap, which leaves the loop.
+        assertEquals(687, loop.landingSamples());
         UnpredictableBranches.Branch tagType = loop.branches().stream()
                 .filter(b -> b.branch().address() == BASE + 0x414).findFirst().orElseThrow();
         assertEquals("cbnz w2, 0x148c", tagType.branch().text());

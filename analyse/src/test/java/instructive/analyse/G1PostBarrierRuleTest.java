@@ -28,7 +28,7 @@ class G1PostBarrierRuleTest {
         return Stream.of(
                 // array[i & 1023] = values[i & 15]: the array survived a full GC, the values
                 // are young, so every store crosses regions into a card that isn't young
-                arguments(Architecture.AARCH64, "g1-old-to-young.tsv", 0x58, 198, 50),
+                arguments(Architecture.AARCH64, "g1-old-to-young.tsv", 0x70, 197, 50),
                 arguments(Architecture.AARCH64, "g1-old-to-young-jdk21.tsv", 0xf8, 197, 63),
                 arguments(Architecture.AARCH64, "g1-old-to-young-jdk17.tsv", 0xd8, 196, 42),
                 arguments(Architecture.X86, "g1-old-to-young-jdk21.tsv", 0xe7, 197, 112),
@@ -36,7 +36,7 @@ class G1PostBarrierRuleTest {
                 // Boxes stored into a list's array and an Integer[] that survived earlier
                 // collections: old to young too
                 arguments(Architecture.AARCH64, "list-add.tsv", 0x350, 77, 18),
-                arguments(Architecture.X86, "list-add.tsv", 0xa5, 94, 75),
+                arguments(Architecture.X86, "list-add.tsv", 0x1a0, 94, 75),
                 arguments(Architecture.AARCH64, "box-integers.tsv", 0x10c, 95, 15),
                 // appender.container = appender.container.add(i), add returning this: the
                 // appender survived a full GC, the container is young (RoaringBitmap #294)

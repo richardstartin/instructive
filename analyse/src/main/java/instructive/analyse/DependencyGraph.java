@@ -1,6 +1,7 @@
 package instructive.analyse;
 
 import instructive.disassemble.Instruction;
+import instructive.disassemble.InstructionKind;
 import instructive.disassemble.RegisterModel;
 import instructive.disassemble.RegisterUsage;
 import java.util.ArrayDeque;
@@ -47,12 +48,13 @@ import java.util.Set;
  * <p>Built {@linkplain #of(ControlFlowGraph, RegisterModel, MemoryLocations, boolean) with
  * memory}, a store and a load of the same {@link MemoryLocations location} are a
  * dependency too: a value carried round a loop through memory (a field updated across a
- * call, a slot, {@code hist[x]++}) closes a recurrence like one carried in a register, with
+ * call, {@code hist[x]++}) closes a recurrence like one carried in a register, with
  * store forwarding on its cycle. These dependencies are kept apart from register ones
  * ({@link #memoryDependencies} and {@link #loopCarriedMemoryDependencies}).
  * {@link #dependencies} and {@link #loopCarriedDependencies}
- * are registers' alone, while recurrences follow both. Straight-line chains also follow
- * a spilled register's value through its frame slot to its reload.
+ * are registers' alone, while recurrences follow both. Frame slots (spills) are never
+ * locations here: no dependency, chain or recurrence is traced from a spill to its reload,
+ * except by the chains along taken paths ({@link #chainsWithin}), when no call comes between.
  */
 public final class DependencyGraph {
 
@@ -322,16 +324,15 @@ public final class DependencyGraph {
         this.chainLength = new int[size];
         this.longest = new int[size];
         this.extended = new boolean[size];
-        chains(controlFlow, order, positionOf, dependencies, null, chainLength, longest, extended);
+        chains(controlFlow, order, positionOf, dependencies, chainLength, longest, extended);
     }
 
     /**
      * {@code registers}' graph with dependencies through {@code memory}'s locations added.
      * Everything through registers alone (dependencies, stores' dependencies, carried
      * writers) is the same as {@code registers}', so it is shared, not rebuilt; only the
-     * locations' reaching definitions are solved. Straight-line chains are shared too
-     * unless a load reads a frame slot a store reaches within the iteration: chains follow
-     * a spilled value through its slot to its reload, so then they are found again.
+     * locations' reaching definitions are solved, frame slots left out, so straight-line
+     * chains are shared too.
      */
     private DependencyGraph(DependencyGraph registers, RegisterFlow registerFlow, MemoryLocations memory,
             boolean indexed) {
@@ -353,8 +354,8 @@ public final class DependencyGraph {
         String[][] locationWrites = new String[size][];
         boolean[] known = new boolean[size];
         for (int i = 0; i < size; i++) {
-            locationReads[i] = sortedDistinct(memory.loads(i, indexed));
-            locationWrites[i] = distinct(memory.stores(i, indexed));
+            locationReads[i] = sortedDistinct(withoutFrame(memory, memory.loads(i, indexed)));
+            locationWrites[i] = distinct(withoutFrame(memory, memory.stores(i, indexed)));
             known[i] = usage[i].known();
         }
         ReachingDefinitions locations = ReachingDefinitions.ofNames(controlFlow, known, locationReads, locationWrites,
@@ -364,16 +365,12 @@ public final class DependencyGraph {
         ReachingDefinitions registerDefinitions = registerFlow.definitions;
         Relation.Builder memoryWriters = new Relation.Builder(size, registerFlow.scratch);
         Relation.Builder indexedWriters = new Relation.Builder(size, registerFlow.scratch);
-        // Each instruction's within-iteration writers of the frame slots it loads.
-        Relation.Builder frameWriters = new Relation.Builder(size, registerFlow.scratch);
-        boolean framesReached = false;
         CarriedBuilder carriedHere = new CarriedBuilder(size, registerFlow.scratch);
         for (int i = 0; i < size; i++) {
             String[] here = locationReads[i];
             if (here.length == 0) {
                 memoryWriters.endRow();
                 indexedWriters.endRow();
-                frameWriters.endRow();
                 carriedHere.addRow(registers.carried, i);
                 carriedHere.writers.endRow();
                 continue;
@@ -381,15 +378,10 @@ public final class DependencyGraph {
             for (int b = 0; b < here.length; b++) {
                 int q = locations.slot(i, b);
                 boolean isIndexed = MemoryLocations.isIndexed(here[b]);
-                boolean frame = !isIndexed && memory.isFrame(here[b]);
                 for (int k = locationForward.start(q), e = locationForward.end(q); k < e; k++) {
                     memoryWriters.add(locationForward.value(k));
                     if (isIndexed) {
                         indexedWriters.add(locationForward.value(k));
-                    }
-                    if (frame) {
-                        frameWriters.add(locationForward.value(k));
-                        framesReached = true;
                     }
                 }
             }
@@ -397,8 +389,6 @@ public final class DependencyGraph {
             memoryWriters.endRow();
             indexedWriters.sortRow();
             indexedWriters.endRow();
-            frameWriters.sortRow();
-            frameWriters.endRow();
             // Carried dependencies of the registers and locations read, in the order of
             // their names, as one list (no location is a register).
             String[] registerReads = registerFlow.reads[i];
@@ -419,29 +409,19 @@ public final class DependencyGraph {
         this.memoryDependencies = memoryWriters.build();
         this.indexedDependencies = indexedWriters.build();
         this.carried = carriedHere.build();
-        if (!framesReached) {
-            this.chainLength = registers.chainLength;
-            this.longest = registers.longest;
-            this.extended = registers.extended;
-        } else {
-            this.chainLength = new int[size];
-            this.longest = new int[size];
-            this.extended = new boolean[size];
-            chains(controlFlow, order, positionOf, dependencies, frameWriters.build(), chainLength, longest, extended);
-        }
+        this.chainLength = registers.chainLength;
+        this.longest = registers.longest;
+        this.extended = registers.extended;
     }
 
     // Each instruction's longest straight-line chain in topological `order`: the chain of its
-    // longest writer (through `dependencies`, and `frameWriters` if not null: stores of the
-    // frame slots it loads) in its own innermost loop, latest of equals, plus itself.
+    // longest writer (through `dependencies`) in its own innermost loop, latest of equals,
+    // plus itself.
     private static void chains(ControlFlowGraph controlFlow, int[] order, int[] positionOf, Relation dependencies,
-            Relation frameWriters, int[] chainLength, int[] longest, boolean[] extended) {
+            int[] chainLength, int[] longest, boolean[] extended) {
         for (int i : order) {
             int loop = controlFlow.innermostLoop(controlFlow.blockOf(i));
             int best = longestWriter(controlFlow, loop, dependencies, i, -1, chainLength, positionOf);
-            if (frameWriters != null) {
-                best = longestWriter(controlFlow, loop, frameWriters, i, best, chainLength, positionOf);
-            }
             chainLength[i] = best < 0 ? 1 : chainLength[best] + 1;
             longest[i] = best;
         }
@@ -470,6 +450,49 @@ public final class DependencyGraph {
 
     private static final String[] NO_LOCATIONS = new String[0];
     private static final int[] NONE = new int[0];
+
+    // `names`' frame slots alone.
+    private static String[] onlyFrame(MemoryLocations memory, String[] names) {
+        int frames = 0;
+        for (String name : names) {
+            if (memory.isFrame(name)) {
+                frames++;
+            }
+        }
+        if (frames == names.length) {
+            return names;
+        }
+        String[] kept = new String[frames];
+        int n = 0;
+        for (String name : names) {
+            if (memory.isFrame(name)) {
+                kept[n++] = name;
+            }
+        }
+        return kept;
+    }
+
+    // `names` without frame slots: a spill and its reload are the register allocator's
+    // traffic, not the program's, so no dependency is traced through a slot.
+    private static String[] withoutFrame(MemoryLocations memory, String[] names) {
+        int frames = 0;
+        for (String name : names) {
+            if (memory.isFrame(name)) {
+                frames++;
+            }
+        }
+        if (frames == 0) {
+            return names;
+        }
+        String[] kept = new String[names.length - frames];
+        int n = 0;
+        for (String name : names) {
+            if (!memory.isFrame(name)) {
+                kept[n++] = name;
+            }
+        }
+        return kept;
+    }
 
     // The distinct names, sorted: the array itself if it is already (most have one name).
     private static String[] sortedDistinct(String[] names) {
@@ -789,8 +812,8 @@ public final class DependencyGraph {
     }
 
     /**
-     * The register the location a memory recurrence is carried through is addressed from
-     * ({@code sp} for a spill slot); empty for a register's recurrence, or a location
+     * The register the location a memory recurrence is carried through is addressed from;
+     * empty for a register's recurrence, or a location
      * addressed from a loaded pointer.
      */
     public Optional<String> carrierRoot(Recurrence recurrence) {
@@ -882,6 +905,116 @@ public final class DependencyGraph {
             }
         }
         return writers == null ? NONE : count == writers.length ? writers : Arrays.copyOf(writers, count);
+    }
+
+    /**
+     * Straight-line chains as {@link #chainLength} has them, along paths through
+     * {@code blocks} alone: an instruction depends on a write only if the write reaches it
+     * without leaving {@code blocks}, and instructions outside are on no chain.
+     * {@link TakenPaths} gives the blocks the samples show are run.
+     *
+     * <p>In a graph {@linkplain #of(ControlFlowGraph, RegisterModel, MemoryLocations, boolean)
+     * with memory}, these chains also follow a value from its spill to a reload of its frame
+     * slot, if no call comes between: a value spilled for want of registers is still on the
+     * chain, and its reload waits for the store to be forwarded. A call ends what the frame
+     * carries (the call saves a value kept across it, and no chain of dependent instructions
+     * runs through a call), as does a change of the frame (a push or pop moving the stack
+     * pointer). {@link #dependencies} and recurrences follow no spill.
+     */
+    StraightLineChains chainsWithin(BitSet blocks) {
+        Relation forward = registerDefinitions.forwardWithin(blocks);
+        int size = order.length;
+        Relation frameForward = null;
+        ReachingDefinitions frames = null;
+        if (memory != null) {
+            String[][] slotReads = new String[size][];
+            String[][] slotWrites = new String[size][];
+            boolean[] known = new boolean[size];
+            boolean reloads = false;
+            for (int i = 0; i < size; i++) {
+                slotReads[i] = sortedDistinct(onlyFrame(memory, memory.loads(i, false)));
+                slotWrites[i] = distinct(onlyFrame(memory, memory.stores(i, false)));
+                // A call ends what the frame carries: taken as of unknown usage here, it kills
+                // every slot's definitions and defines none.
+                InstructionKind kind = controlFlow.instructions().get(i).kind();
+                known[i] = usage[i].known() && kind != InstructionKind.CALL && kind != InstructionKind.INDIRECT_CALL;
+                reloads |= slotReads[i].length > 0;
+            }
+            if (reloads) {
+                frames = ReachingDefinitions.ofNames(controlFlow, known, slotReads, slotWrites,
+                        registerDefinitions.scratch(), memory);
+                frameForward = frames.forwardWithin(blocks);
+            }
+        }
+        Relation.Builder within = new Relation.Builder(size, registerDefinitions.scratch());
+        for (int i = 0; i < size; i++) {
+            if (blocks.get(controlFlow.blockOf(i))) {
+                for (int r = 0, n = registerDefinitions.readCount(i); r < n; r++) {
+                    int q = registerDefinitions.slot(i, r);
+                    for (int k = forward.start(q), e = forward.end(q); k < e; k++) {
+                        within.add(forward.value(k));
+                    }
+                }
+                if (frames != null) {
+                    for (int r = 0, n = frames.readCount(i); r < n; r++) {
+                        int q = frames.slot(i, r);
+                        for (int k = frameForward.start(q), e = frameForward.end(q); k < e; k++) {
+                            within.add(frameForward.value(k));
+                        }
+                    }
+                }
+                within.sortRow();
+            }
+            within.endRow();
+        }
+        Relation dependencies = within.build();
+        int[] lengths = new int[size];
+        int[] longestWriter = new int[size];
+        boolean[] extendedBy = new boolean[size];
+        chains(controlFlow, order, positionOf, dependencies, lengths, longestWriter, extendedBy);
+        for (int i = 0; i < size; i++) {
+            if (!blocks.get(controlFlow.blockOf(i))) {
+                lengths[i] = 0;
+            }
+        }
+        return new StraightLineChains(lengths, longestWriter, extendedBy);
+    }
+
+    /**
+     * Each instruction's longest straight-line chain, in some part of the code
+     * ({@link #chainsWithin}): its length (0 for an instruction outside that part), its
+     * previous instruction, and whether a later chain runs through it.
+     */
+    static final class StraightLineChains {
+        private final int[] length;
+        private final int[] longest;
+        private final boolean[] extended;
+
+        private StraightLineChains(int[] length, int[] longest, boolean[] extended) {
+            this.length = length;
+            this.longest = longest;
+            this.extended = extended;
+        }
+
+        /** The length, in instructions, of the longest chain ending at {@code index}. */
+        int length(int index) {
+            return length[index];
+        }
+
+        /** Whether some later instruction's longest chain runs through {@code index}. */
+        boolean isExtended(int index) {
+            return extended[index];
+        }
+
+        /** The indexes on the longest chain ending at {@code index}, first to last. */
+        int[] chain(int index) {
+            int[] chain = new int[length[index]];
+            int n = chain.length;
+            for (int i = index; i >= 0 && n > 0; i = longest[i]) {
+                chain[--n] = i;
+            }
+            return chain;
+        }
     }
 
     /** The length, in instructions, of the longest straight-line chain ending at {@code index}. */

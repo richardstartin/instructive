@@ -30,8 +30,8 @@ import java.util.function.ToLongFunction;
  *       the next iteration a load of the same location, with store forwarding on the cycle
  *       (a field updated every iteration across a call). These are reported at any length
  *       of at least {@code minimumMemoryRecurrenceLength}, since the forwarding alone costs
- *       several cycles an iteration; not through a frame slot (a spill, which
- *       {@link RegisterSpillRule} reports), memory addressed from a register the runtime keeps
+ *       several cycles an iteration; never through a frame slot (a spill, which
+ *       {@link RegisterSpillRule} reports, and which the graph doesn't follow), memory addressed from a register the runtime keeps
  *       its own structures in (the thread's TLAB top: {@link AllocationInLoopRule}'s), an
  *       atomic update ({@link FetchInLoopRule}'s), or a value copied unchanged (a field
  *       assigned to itself);
@@ -40,8 +40,13 @@ import java.util.function.ToLongFunction;
  *       {@linkplain DependencyChain.CarriedMemory#indexed() indexed}, unless a certain
  *       recurrence covers them;</li>
  *   <li>maximal straight-line chains (ones no later instruction extends) of at least
- *       {@code minimumChainLength} instructions, following a spilled value through its
- *       frame slot to its reload. A chain entirely in a reported recurrence, such as a
+ *       {@code minimumChainLength} instructions, through registers, and from a spill to
+ *       its reload when no call comes between (a value spilled for want of registers is
+ *       still on its chain, and the reload waits for the store to be forwarded; a value
+ *       saved across a call isn't: no chain runs through a call). With samples, chains only run along the paths
+ *       they show are taken ({@link TakenPaths}): not into an arm with no samples whose
+ *       sibling has them, nor through a write that reaches only that way, since a chain
+ *       there describes code that didn't run. A chain entirely in a reported recurrence, such as a
  *       chain from the first element's load into the cycle, is left out.</li>
  * </ul>
  * Findings come hottest first, by {@link DependencyChain#samples()}, then by critical path.
@@ -180,11 +185,17 @@ public final class LongDependencyChainRule {
                     OptionalLong.of(header), carriedMemory));
         }
 
+        // Straight-line chains along the paths the samples show are taken (all of them
+        // without samples): a chain through an arm that wasn't run, or out into a slow path,
+        // says nothing about the code that ran. They follow spills to their reloads where no
+        // call comes between.
+        BitSet taken = TakenPaths.of(controlFlow, sampleCounts);
+        DependencyGraph.StraightLineChains takenChains = graph.chainsWithin(taken);
         for (int i = 0; i < graph.size(); i++) {
-            if (graph.chainLength(i) < minimumChainLength || graph.isExtended(i)) {
+            if (takenChains.length(i) < minimumChainLength || takenChains.isExtended(i)) {
                 continue;
             }
-            int[] chain = graph.longestChainArray(i);
+            int[] chain = takenChains.chain(i);
             // A chain into a recurrence, such as the first element's load and then the
             // cycle, is part of the recurrence's finding.
             if (containedInAny(chain, reportedInstructions)) {

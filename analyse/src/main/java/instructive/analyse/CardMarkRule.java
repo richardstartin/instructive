@@ -31,8 +31,7 @@ import java.util.function.ToLongFunction;
  * first; a byte load from the same card makes the mark {@link CardMarkInLoop.CardMark#conditional()
  * conditional}; G1's post-barrier, which compares the card with its young value (2) and
  * dirties it on a slow path, isn't reported. Values are traced within the loop, across its back edge too, accepting
- * the candidate definition of the needed shape where the control flow graph's uncommon
- * trap edges add others.
+ * the candidate definition of the needed shape where several reach.
  *
  * <p>Each card mark belongs to the smallest natural loop containing it, or to the cycle
  * containing it if none does, and a loop is reported if it has at least

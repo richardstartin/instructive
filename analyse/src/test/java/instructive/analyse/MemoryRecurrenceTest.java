@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import instructive.disassemble.Instruction;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -103,24 +104,17 @@ class MemoryRecurrenceTest {
             assertEquals(List.of(), asList(registers.memoryDependencies(i)));
             assertEquals(asList(registers.dependencies(i)), asList(both.dependencies(i)));
             assertEquals(asList(registers.loopCarriedDependencies(i)), asList(both.loopCarriedDependencies(i)));
-            List<Integer> path = both.longestChainEndingAt(i);
-            boolean followsSlot = false;
-            for (int j = 1; j < path.size(); j++) {
-                int load = path.get(j);
-                if (asList(both.memoryDependencies(load)).contains(path.get(j - 1))) {
-                    assertTrue(memory.isFrame(memory.loads(load, false)[0]));
-                    followsSlot = true;
-                }
-            }
-            if (!followsSlot) {
-                assertEquals(registers.chainLength(i), both.chainLength(i));
+            // Chains never pass through a spill slot, so they are the registers'.
+            assertEquals(registers.longestChainEndingAt(i), both.longestChainEndingAt(i));
+            if (both.memoryDependencies(i).length > 0) {
+                assertTrue(Arrays.stream(memory.loads(i, false)).noneMatch(memory::isFrame));
             }
         }
         assertTrue(registers.recurrences().stream().allMatch(r -> r.carrier() == DependencyGraph.Carrier.REGISTER));
-        // The field's, through the pointer in the slot; the rest are the frame's spill slots.
+        // Only the field's, through the pointer in the slot: none through the spill slots.
         assertEquals(List.of(arch == Architecture.AARCH64 ? "[[sp] + 0x10]" : "[[rsp] + 0x10]"),
                 both.recurrences().stream().filter(r -> r.carrier() == DependencyGraph.Carrier.MEMORY)
-                        .map(DependencyGraph.Recurrence::register).filter(r -> r.startsWith("[[")).distinct().toList());
+                        .map(DependencyGraph.Recurrence::register).distinct().toList());
     }
 
     @ParameterizedTest

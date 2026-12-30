@@ -439,8 +439,10 @@ the loop, which the analysis doesn't match (see [Through memory](#through-memory
 
 The rule reports chains like this one as `LOOP_CARRIED` findings when the critical path is
 at least 8 instructions. It also reports straight-line chains, of at least 16 instructions
-within one pass through the code. Findings are ranked by the samples on their
-instructions:
+within one pass through the code. With samples, a straight-line chain only runs along the
+paths they show were taken: at a branch, an arm with no samples whose sibling has some
+didn't run, so no chain goes into it or through a value that reaches only by way of it.
+Findings are ranked by the samples on their instructions:
 
 ```java
 List<Instruction> code = new Aarch64Disassembler().decodeAll(profile.machineCode().orElseThrow(), profile.address());
@@ -497,12 +499,14 @@ repeat: those findings say so. Indexes the loop counts (`a[i]`, `a[i - 1]`) aren
 The rule leaves out recurrences carried by stack slots, the runtime's thread structures
 (TLAB top, G1's queues) and cycles of plain copies. `RegisterSpillRule` reports spills.
 
-A straight-line chain can still follow a value through a spill and reload. For example,
+A straight-line chain follows a value through a spill and its reload when no call comes
+between them. A value C2 spilled because it ran out of registers is still on its chain,
+and the reload waits for the store to be forwarded. A value saved across a call isn't:
 C2 might store the next input position at `[rsp + 0x14]`, call an arraycopy stub, then
-reload the position to address the next input word. Outside recognised loops the analysis
-matches direct stack accesses covering whole aligned four-byte slots at non-negative
-offsets. A call returns with the same stack pointer. An explicit stack adjustment or an
-unresolved write through the stack pointer breaks the link.
+reload the position to address the next input word, and no chain of dependent
+instructions runs through the call. A change of the stack pointer between the spill and
+the reload also breaks the link. The reload's store is found along the paths taken, like
+the registers' writes. Recurrences and the dependencies other rules use follow no spill.
 
 On `MethodGraphs.memoryDependencies(false)`, `memoryDependencies(i)` gives the stores
 that can reach load `i` in one pass. `loopCarriedMemoryDependencies(i)` gives those that
@@ -2101,9 +2105,10 @@ since the store of the new top can start the iteration. The stores addressed by 
 object are its initialisation.
 
 Each allocation belongs to the smallest natural loop containing it, or, if none does, to
-the cycle in the control flow graph containing it. On x86, the `list.add` loop on JDK 25 is
-entered in its middle and, because calls are assumed to return, also reached through an
-uncommon trap's call; neither entry dominates the other, so it is no natural loop. A loop
+the cycle in the control flow graph containing it, for loops C2 enters at more than one
+place. (Calls into uncommon traps never return, so they end their paths: on x86 the
+`list.add` loop on JDK 25 is entered in its middle and, when the trap's call fell through,
+was also reached through it, so it wasn't a natural loop.) A loop
 is reported if it has at least 10% of the method's samples (or always, without samples).
 For the profile above:
 
