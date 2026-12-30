@@ -41,7 +41,10 @@ import java.util.function.ToLongFunction;
  *       recurrence covers them;</li>
  *   <li>maximal straight-line chains (ones no later instruction extends) of at least
  *       {@code minimumChainLength} instructions, through registers only: a chain isn't
- *       traced from a spill to its reload. A chain entirely in a reported recurrence, such as a
+ *       traced from a spill to its reload. With samples, chains only run along the paths
+ *       they show are taken ({@link TakenPaths}): not into an arm with no samples whose
+ *       sibling has them, nor through a write that reaches only that way, since a chain
+ *       there describes code that didn't run. A chain entirely in a reported recurrence, such as a
  *       chain from the first element's load into the cycle, is left out.</li>
  * </ul>
  * Findings come hottest first, by {@link DependencyChain#samples()}, then by critical path.
@@ -180,11 +183,19 @@ public final class LongDependencyChainRule {
                     OptionalLong.of(header), carriedMemory));
         }
 
+        // Straight-line chains along the paths the samples show are taken: a chain through
+        // an arm that wasn't run, or out into a slow path, says nothing about the code that
+        // ran. Without samples, or with every block taken, the graph's own chains.
+        BitSet taken = TakenPaths.of(controlFlow, sampleCounts);
+        DependencyGraph.StraightLineChains takenChains = taken.cardinality() == controlFlow.blocks().size()
+                ? null : graph.chainsWithin(taken);
         for (int i = 0; i < graph.size(); i++) {
-            if (graph.chainLength(i) < minimumChainLength || graph.isExtended(i)) {
+            int length = takenChains == null ? graph.chainLength(i) : takenChains.length(i);
+            boolean extended = takenChains == null ? graph.isExtended(i) : takenChains.isExtended(i);
+            if (length < minimumChainLength || extended) {
                 continue;
             }
-            int[] chain = graph.longestChainArray(i);
+            int[] chain = takenChains == null ? graph.longestChainArray(i) : takenChains.chain(i);
             // A chain into a recurrence, such as the first element's load and then the
             // cycle, is part of the recurrence's finding.
             if (containedInAny(chain, reportedInstructions)) {

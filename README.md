@@ -439,8 +439,10 @@ the loop, which the analysis doesn't match (see [Through memory](#through-memory
 
 The rule reports chains like this one as `LOOP_CARRIED` findings when the critical path is
 at least 8 instructions. It also reports straight-line chains, of at least 16 instructions
-within one pass through the code. Findings are ranked by the samples on their
-instructions:
+within one pass through the code. With samples, a straight-line chain only runs along the
+paths they show were taken: at a branch, an arm with no samples whose sibling has some
+didn't run, so no chain goes into it or through a value that reaches only by way of it.
+Findings are ranked by the samples on their instructions:
 
 ```java
 List<Instruction> code = new Aarch64Disassembler().decodeAll(profile.machineCode().orElseThrow(), profile.address());

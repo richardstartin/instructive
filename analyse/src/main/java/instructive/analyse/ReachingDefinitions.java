@@ -1,5 +1,6 @@
 package instructive.analyse;
 
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +29,19 @@ final class ReachingDefinitions {
     // Each name's number (-1 for a name with none); each instruction's written names.
     private final ToIntFunction<String> ids;
     private final int[][] writtenIds;
+    // What a solve needs, kept for solving again within some of the blocks (forwardWithin).
+    private final ControlFlowGraph controlFlow;
+    private final Effects effects;
+    private final boolean[] known;
+    private final int[][] readIds;
+    private final int[] writeStart;
+    private final int[] definitions;
+    private final int[] start;
+    private final int[] instruction;
+    private final MemoryLocations memory;
+    private final int[] frameIds;
+    private final int words;
+    private final Scratch scratch;
 
     /**
      * Solves for {@code reads[i]} at each instruction {@code i}, given what each writes
@@ -218,9 +232,44 @@ final class ReachingDefinitions {
         int cells = blocks.size() * words;
         long[] work = scratch.bits(words);
         all = solve(controlFlow, effects, known, readIds, writtenIds, writeStart, definitions, start, instruction,
-                memory, frameIds, false, words, readStart[size], scratch.blockBits(cells), work, scratch);
+                memory, frameIds, false, null, words, readStart[size], scratch.blockBits(cells), work, scratch);
         forward = solve(controlFlow, effects, known, readIds, writtenIds, writeStart, definitions, start, instruction,
-                memory, frameIds, true, words, readStart[size], scratch.blockBits(cells), work, scratch);
+                memory, frameIds, true, null, words, readStart[size], scratch.blockBits(cells), work, scratch);
+        this.controlFlow = controlFlow;
+        this.effects = effects;
+        this.known = known;
+        this.readIds = readIds;
+        this.writeStart = writeStart;
+        this.definitions = definitions;
+        this.start = start;
+        this.instruction = instruction;
+        this.memory = memory;
+        this.frameIds = frameIds;
+        this.words = words;
+        this.scratch = scratch;
+    }
+
+    /**
+     * As {@link #forward}, along paths through {@code blocks} alone: definitions reach a
+     * block only from its predecessors among them, and blocks outside define nothing. A read
+     * in one of {@code blocks} has as writers only instructions in {@code blocks} whose
+     * definitions reach it without leaving them. Rows of reads outside are of no use.
+     */
+    Relation forwardWithin(BitSet blocks) {
+        int cells = controlFlow.blocks().size() * words;
+        return solve(controlFlow, effects, known, readIds, writtenIds, writeStart, definitions, start, instruction,
+                memory, frameIds, true, blocks, words, readStart[readIds.length], scratch.blockBits(cells),
+                scratch.bits(words), scratch);
+    }
+
+    /** How many names instruction {@code i} reads: its slots are {@code slot(i, 0)} onwards. */
+    int readCount(int i) {
+        return readStart[i + 1] - readStart[i];
+    }
+
+    /** The bit sets and buffers this solves in. */
+    Scratch scratch() {
+        return scratch;
     }
 
     /** The number of a name some known instruction writes, or -1 if none does. */
@@ -257,14 +306,16 @@ final class ReachingDefinitions {
     }
 
     // The definitions reaching a block's entry, into `into`: the union of its predecessors'
-    // exits (rows of `out`, `words` long; without retreating edges if forwardOnly).
+    // exits (rows of `out`, `words` long; without retreating edges if forwardOnly; only
+    // predecessors in `within`, unless it is null).
     private static void entry(ControlFlowGraph controlFlow, List<ControlFlowGraph.BasicBlock> blocks, int block,
-            long[] out, int words, boolean forwardOnly, long[] into) {
+            long[] out, int words, boolean forwardOnly, BitSet within, long[] into) {
         java.util.Arrays.fill(into, 0, words, 0);
         int[] predecessors = blocks.get(block).predecessors();
         for (int p = 0, n = predecessors.length; p < n; p++) {
             int predecessor = predecessors[p];
-            if (forwardOnly && controlFlow.isRetreating(predecessor, block)) {
+            if (forwardOnly && controlFlow.isRetreating(predecessor, block)
+                    || within != null && !within.get(predecessor)) {
                 continue;
             }
             for (int w = 0, row = predecessor * words; w < words; w++) {
@@ -333,8 +384,8 @@ final class ReachingDefinitions {
 
     private static Relation solve(ControlFlowGraph controlFlow, Effects effects, boolean[] known,
             int[][] readIds, int[][] writtenIds, int[] writeStart, int[] definitions, int[] start, int[] instruction,
-            MemoryLocations memory, int[] frameIds, boolean forwardOnly, int words, int slots, long[] out, long[] exit,
-            Scratch scratch) {
+            MemoryLocations memory, int[] frameIds, boolean forwardOnly, BitSet within, int words, int slots, long[] out,
+            long[] exit, Scratch scratch) {
         List<ControlFlowGraph.BasicBlock> blocks = controlFlow.blocks();
         int count = blocks.size();
         // Only each block's exit is kept (`out`'s rows, empty): its entry is the union of its
@@ -352,7 +403,11 @@ final class ReachingDefinitions {
                     continue;
                 }
                 dirty[block] = false;
-                entry(controlFlow, blocks, block, out, words, forwardOnly, exit);
+                if (within != null && !within.get(block)) {
+                    // Defines nothing: its exit stays empty.
+                    continue;
+                }
+                entry(controlFlow, blocks, block, out, words, forwardOnly, within, exit);
                 effects.apply(block, exit, words, start);
                 int row = block * words;
                 if (java.util.Arrays.mismatch(exit, 0, words, out, row, row + words) >= 0) {
@@ -409,7 +464,7 @@ final class ReachingDefinitions {
                         reaching.repeat(scannedFrom[id], scannedTo[id]);
                     } else {
                         if (!entryKnown) {
-                            entry(controlFlow, blocks, block.index(), out, words, forwardOnly, state);
+                            entry(controlFlow, blocks, block.index(), out, words, forwardOnly, within, state);
                             entryKnown = true;
                         }
                         scannedFrom[id] = reaching.position();

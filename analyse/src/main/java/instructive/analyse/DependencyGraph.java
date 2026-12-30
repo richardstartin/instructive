@@ -884,6 +884,78 @@ public final class DependencyGraph {
         return writers == null ? NONE : count == writers.length ? writers : Arrays.copyOf(writers, count);
     }
 
+    /**
+     * Straight-line chains as {@link #chainLength} has them, through registers, along paths
+     * through {@code blocks} alone: an instruction depends on a write only if the write
+     * reaches it without leaving {@code blocks}, and instructions outside are on no chain.
+     * {@link TakenPaths} gives the blocks the samples show are run.
+     */
+    StraightLineChains chainsWithin(BitSet blocks) {
+        Relation forward = registerDefinitions.forwardWithin(blocks);
+        int size = order.length;
+        Relation.Builder within = new Relation.Builder(size, registerDefinitions.scratch());
+        for (int i = 0; i < size; i++) {
+            if (blocks.get(controlFlow.blockOf(i))) {
+                for (int r = 0, n = registerDefinitions.readCount(i); r < n; r++) {
+                    int q = registerDefinitions.slot(i, r);
+                    for (int k = forward.start(q), e = forward.end(q); k < e; k++) {
+                        within.add(forward.value(k));
+                    }
+                }
+                within.sortRow();
+            }
+            within.endRow();
+        }
+        Relation dependencies = within.build();
+        int[] lengths = new int[size];
+        int[] longestWriter = new int[size];
+        boolean[] extendedBy = new boolean[size];
+        chains(controlFlow, order, positionOf, dependencies, lengths, longestWriter, extendedBy);
+        for (int i = 0; i < size; i++) {
+            if (!blocks.get(controlFlow.blockOf(i))) {
+                lengths[i] = 0;
+            }
+        }
+        return new StraightLineChains(lengths, longestWriter, extendedBy);
+    }
+
+    /**
+     * Each instruction's longest straight-line chain, in some part of the code
+     * ({@link #chainsWithin}): its length (0 for an instruction outside that part), its
+     * previous instruction, and whether a later chain runs through it.
+     */
+    static final class StraightLineChains {
+        private final int[] length;
+        private final int[] longest;
+        private final boolean[] extended;
+
+        private StraightLineChains(int[] length, int[] longest, boolean[] extended) {
+            this.length = length;
+            this.longest = longest;
+            this.extended = extended;
+        }
+
+        /** The length, in instructions, of the longest chain ending at {@code index}. */
+        int length(int index) {
+            return length[index];
+        }
+
+        /** Whether some later instruction's longest chain runs through {@code index}. */
+        boolean isExtended(int index) {
+            return extended[index];
+        }
+
+        /** The indexes on the longest chain ending at {@code index}, first to last. */
+        int[] chain(int index) {
+            int[] chain = new int[length[index]];
+            int n = chain.length;
+            for (int i = index; i >= 0 && n > 0; i = longest[i]) {
+                chain[--n] = i;
+            }
+            return chain;
+        }
+    }
+
     /** The length, in instructions, of the longest straight-line chain ending at {@code index}. */
     public int chainLength(int index) {
         return chainLength[index];
