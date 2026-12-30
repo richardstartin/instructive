@@ -40,8 +40,10 @@ import java.util.function.ToLongFunction;
  *       {@linkplain DependencyChain.CarriedMemory#indexed() indexed}, unless a certain
  *       recurrence covers them;</li>
  *   <li>maximal straight-line chains (ones no later instruction extends) of at least
- *       {@code minimumChainLength} instructions, through registers only: a chain isn't
- *       traced from a spill to its reload. With samples, chains only run along the paths
+ *       {@code minimumChainLength} instructions, through registers, and from a spill to
+ *       its reload when no call comes between (a value spilled for want of registers is
+ *       still on its chain, and the reload waits for the store to be forwarded; a value
+ *       saved across a call isn't: no chain runs through a call). With samples, chains only run along the paths
  *       they show are taken ({@link TakenPaths}): not into an arm with no samples whose
  *       sibling has them, nor through a write that reaches only that way, since a chain
  *       there describes code that didn't run. A chain entirely in a reported recurrence, such as a
@@ -183,19 +185,17 @@ public final class LongDependencyChainRule {
                     OptionalLong.of(header), carriedMemory));
         }
 
-        // Straight-line chains along the paths the samples show are taken: a chain through
-        // an arm that wasn't run, or out into a slow path, says nothing about the code that
-        // ran. Without samples, or with every block taken, the graph's own chains.
+        // Straight-line chains along the paths the samples show are taken (all of them
+        // without samples): a chain through an arm that wasn't run, or out into a slow path,
+        // says nothing about the code that ran. They follow spills to their reloads where no
+        // call comes between.
         BitSet taken = TakenPaths.of(controlFlow, sampleCounts);
-        DependencyGraph.StraightLineChains takenChains = taken.cardinality() == controlFlow.blocks().size()
-                ? null : graph.chainsWithin(taken);
+        DependencyGraph.StraightLineChains takenChains = graph.chainsWithin(taken);
         for (int i = 0; i < graph.size(); i++) {
-            int length = takenChains == null ? graph.chainLength(i) : takenChains.length(i);
-            boolean extended = takenChains == null ? graph.isExtended(i) : takenChains.isExtended(i);
-            if (length < minimumChainLength || extended) {
+            if (takenChains.length(i) < minimumChainLength || takenChains.isExtended(i)) {
                 continue;
             }
-            int[] chain = takenChains == null ? graph.longestChainArray(i) : takenChains.chain(i);
+            int[] chain = takenChains.chain(i);
             // A chain into a recurrence, such as the first element's load and then the
             // cycle, is part of the recurrence's finding.
             if (containedInAny(chain, reportedInstructions)) {

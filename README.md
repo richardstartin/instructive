@@ -499,12 +499,14 @@ repeat: those findings say so. Indexes the loop counts (`a[i]`, `a[i - 1]`) aren
 The rule leaves out recurrences carried by stack slots, the runtime's thread structures
 (TLAB top, G1's queues) and cycles of plain copies. `RegisterSpillRule` reports spills.
 
-A straight-line chain can still follow a value through a spill and reload. For example,
+A straight-line chain follows a value through a spill and its reload when no call comes
+between them. A value C2 spilled because it ran out of registers is still on its chain,
+and the reload waits for the store to be forwarded. A value saved across a call isn't:
 C2 might store the next input position at `[rsp + 0x14]`, call an arraycopy stub, then
-reload the position to address the next input word. Outside recognised loops the analysis
-matches direct stack accesses covering whole aligned four-byte slots at non-negative
-offsets. A call returns with the same stack pointer. An explicit stack adjustment or an
-unresolved write through the stack pointer breaks the link.
+reload the position to address the next input word, and no chain of dependent
+instructions runs through the call. A change of the stack pointer between the spill and
+the reload also breaks the link. The reload's store is found along the paths taken, like
+the registers' writes. Recurrences and the dependencies other rules use follow no spill.
 
 On `MethodGraphs.memoryDependencies(false)`, `memoryDependencies(i)` gives the stores
 that can reach load `i` in one pass. `loopCarriedMemoryDependencies(i)` gives those that

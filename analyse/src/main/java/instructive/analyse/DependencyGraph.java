@@ -1,6 +1,7 @@
 package instructive.analyse;
 
 import instructive.disassemble.Instruction;
+import instructive.disassemble.InstructionKind;
 import instructive.disassemble.RegisterModel;
 import instructive.disassemble.RegisterUsage;
 import java.util.ArrayDeque;
@@ -52,7 +53,8 @@ import java.util.Set;
  * ({@link #memoryDependencies} and {@link #loopCarriedMemoryDependencies}).
  * {@link #dependencies} and {@link #loopCarriedDependencies}
  * are registers' alone, while recurrences follow both. Frame slots (spills) are never
- * locations here: no dependency, chain or recurrence is traced from a spill to its reload.
+ * locations here: no dependency, chain or recurrence is traced from a spill to its reload,
+ * except by the chains along taken paths ({@link #chainsWithin}), when no call comes between.
  */
 public final class DependencyGraph {
 
@@ -449,7 +451,27 @@ public final class DependencyGraph {
     private static final String[] NO_LOCATIONS = new String[0];
     private static final int[] NONE = new int[0];
 
-    // The distinct names, sorted: the array itself if it is already (most have one name).
+    // `names`' frame slots alone.
+    private static String[] onlyFrame(MemoryLocations memory, String[] names) {
+        int frames = 0;
+        for (String name : names) {
+            if (memory.isFrame(name)) {
+                frames++;
+            }
+        }
+        if (frames == names.length) {
+            return names;
+        }
+        String[] kept = new String[frames];
+        int n = 0;
+        for (String name : names) {
+            if (memory.isFrame(name)) {
+                kept[n++] = name;
+            }
+        }
+        return kept;
+    }
+
     // `names` without frame slots: a spill and its reload are the register allocator's
     // traffic, not the program's, so no dependency is traced through a slot.
     private static String[] withoutFrame(MemoryLocations memory, String[] names) {
@@ -472,6 +494,7 @@ public final class DependencyGraph {
         return kept;
     }
 
+    // The distinct names, sorted: the array itself if it is already (most have one name).
     private static String[] sortedDistinct(String[] names) {
         if (names.length == 0) {
             return NO_LOCATIONS;
@@ -885,14 +908,44 @@ public final class DependencyGraph {
     }
 
     /**
-     * Straight-line chains as {@link #chainLength} has them, through registers, along paths
-     * through {@code blocks} alone: an instruction depends on a write only if the write
-     * reaches it without leaving {@code blocks}, and instructions outside are on no chain.
+     * Straight-line chains as {@link #chainLength} has them, along paths through
+     * {@code blocks} alone: an instruction depends on a write only if the write reaches it
+     * without leaving {@code blocks}, and instructions outside are on no chain.
      * {@link TakenPaths} gives the blocks the samples show are run.
+     *
+     * <p>In a graph {@linkplain #of(ControlFlowGraph, RegisterModel, MemoryLocations, boolean)
+     * with memory}, these chains also follow a value from its spill to a reload of its frame
+     * slot, if no call comes between: a value spilled for want of registers is still on the
+     * chain, and its reload waits for the store to be forwarded. A call ends what the frame
+     * carries (the call saves a value kept across it, and no chain of dependent instructions
+     * runs through a call), as does a change of the frame (a push or pop moving the stack
+     * pointer). {@link #dependencies} and recurrences follow no spill.
      */
     StraightLineChains chainsWithin(BitSet blocks) {
         Relation forward = registerDefinitions.forwardWithin(blocks);
         int size = order.length;
+        Relation frameForward = null;
+        ReachingDefinitions frames = null;
+        if (memory != null) {
+            String[][] slotReads = new String[size][];
+            String[][] slotWrites = new String[size][];
+            boolean[] known = new boolean[size];
+            boolean reloads = false;
+            for (int i = 0; i < size; i++) {
+                slotReads[i] = sortedDistinct(onlyFrame(memory, memory.loads(i, false)));
+                slotWrites[i] = distinct(onlyFrame(memory, memory.stores(i, false)));
+                // A call ends what the frame carries: taken as of unknown usage here, it kills
+                // every slot's definitions and defines none.
+                InstructionKind kind = controlFlow.instructions().get(i).kind();
+                known[i] = usage[i].known() && kind != InstructionKind.CALL && kind != InstructionKind.INDIRECT_CALL;
+                reloads |= slotReads[i].length > 0;
+            }
+            if (reloads) {
+                frames = ReachingDefinitions.ofNames(controlFlow, known, slotReads, slotWrites,
+                        registerDefinitions.scratch(), memory);
+                frameForward = frames.forwardWithin(blocks);
+            }
+        }
         Relation.Builder within = new Relation.Builder(size, registerDefinitions.scratch());
         for (int i = 0; i < size; i++) {
             if (blocks.get(controlFlow.blockOf(i))) {
@@ -900,6 +953,14 @@ public final class DependencyGraph {
                     int q = registerDefinitions.slot(i, r);
                     for (int k = forward.start(q), e = forward.end(q); k < e; k++) {
                         within.add(forward.value(k));
+                    }
+                }
+                if (frames != null) {
+                    for (int r = 0, n = frames.readCount(i); r < n; r++) {
+                        int q = frames.slot(i, r);
+                        for (int k = frameForward.start(q), e = frameForward.end(q); k < e; k++) {
+                            within.add(frameForward.value(k));
+                        }
                     }
                 }
                 within.sortRow();
