@@ -197,16 +197,22 @@ public final class CardMarkRule {
             }
             // With -XX:+UseCondCardMark, a load of the same card, compared with 0 (dirty).
             // G1 compares it with 2 (young) and dirties it on a slow path: not this barrier.
-            // The first in the body: looked up by the card index.
-            int check = roots.cardChecksAddressedFrom(index).first(index);
+            // Every check looked up by the card index counts, not just the first; the first
+            // compared with 0 is the mark's.
+            InstructionsByRoot checks = roots.cardChecksAddressedFrom(index);
+            int check = -1;
+            for (int k = checks.start(index), end = checks.end(index); k < end; k++) {
+                int candidate = checks.instruction(k);
+                CardCheck load = (CardCheck) operation(candidate);
+                if (load.comparedWith().isPresent() && load.comparedWith().getAsLong() != 0
+                        || roots.comparedWithNonZero(candidate)) {
+                    return null;
+                }
+                if (check < 0) {
+                    check = candidate;
+                }
+            }
             if (check >= 0) {
-                CardCheck load = (CardCheck) operation(check);
-                if (load.comparedWith().isPresent() && load.comparedWith().getAsLong() != 0) {
-                    return null;
-                }
-                if (roots.comparedWithNonZero(check)) {
-                    return null;
-                }
                 barrier.set(check);
             }
             BitSet counted = new BitSet();
