@@ -15,7 +15,8 @@ import java.util.List;
  * and after every branch. A conditional branch continues at its target and at the next
  * instruction; an unconditional branch only at its target. Returns, indirect branches and
  * traps ({@link InstructionKind#EXCEPTION}) end a path; a branch out of the method leaves
- * it. Calls return, so they don't end a block, and neither do words the disassembler
+ * it. Calls return, so they don't end a block, except uncommon traps' ({@link
+ * CallEffects#isUncommonTrap}), which end a path; neither do words the disassembler
  * can't decode: in compiled code they are instructions it doesn't know (such as vector
  * extensions it doesn't classify), and data only ever follows a path's end.
  *
@@ -267,7 +268,8 @@ public final class ControlFlowGraph {
         for (int i = 0; i < size; i++) {
             Instruction instruction = code.get(i);
             boolean continues = continuations != null && continuations[i] >= 0;
-            fallsThrough[i] = !continues && fallsThrough(instruction) && i + 1 < segmentEnd[i];
+            fallsThrough[i] = !continues && fallsThrough(instruction) && i + 1 < segmentEnd[i]
+                    && !CallEffects.isUncommonTrap(code, i);
             leader[i] |= i == 0 || (continues && isCall(instruction));
             for (int jump : jumps[i]) {
                 leader[jump] = true;
@@ -521,8 +523,8 @@ public final class ControlFlowGraph {
     // block that reaches the edge's source without passing through the header, among the
     // blocks reached through the header (not, say, unreachable padding that falls into a loop
     // entered by a branch to its middle). A header's loop is the union of its cycles that are
-    // natural (the header dominates them: only entered there) or make no call. Calls are
-    // assumed to return, uncommon traps' too, so a cycle entered elsewhere as well (C2 jumps
+    // natural (the header dominates them: only entered there) or make no call. Calls other
+    // than uncommon traps are assumed to return, so a cycle entered elsewhere as well (C2 jumps
     // into the middle of a loop that another path enters at its top) may not be one when it
     // calls: such cycles would nest in hot natural loops, which then aren't innermost
     // (list-add's hottest loop would be +0x90, not +0x350), and a Snappy decoder's fast loop

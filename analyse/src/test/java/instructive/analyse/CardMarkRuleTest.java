@@ -133,19 +133,19 @@ class CardMarkRuleTest {
     }
 
     // javac compiling (perf/JavacLoop.java) on JDK 25, macOS aarch64, under the Serial and
-    // Parallel collectors with and without UseCondCardMark: large methods whose loops make
-    // calls, which the register model lets every register cross. Resolve.notOverriddenIn is
-    // g1-javac-not-overridden-in.tsv's method; in enterClass and UndetVar.<init> byte fields
-    // of objects whose base seemed to come from a card index (ldrsb w14, [x22, #0x10]) were
-    // taken for checks compared with 0, so unconditional marks were reported as conditional.
+    // Parallel collectors with and without UseCondCardMark: Infer$SubstBounds.
+    // checkCompatibleUpperBounds, a large method with three loops that store references and
+    // make calls, the register model letting registers other than a returning call's result
+    // cross them. Byte fields of objects whose base seemed to come from a card index
+    // (strb wzr, [x20, #0x10]) were taken for card stores and checks compared with 0, so
+    // unconditional marks were reported as conditional (the model's cases below have the
+    // instructions). Every mark is found, conditional exactly with the flag, in the hot loop.
     @ParameterizedTest(name = "{0}")
     @CsvSource({
-        "card-mark-javac-not-overridden-in-parallel.tsv, 4, false",
-        "card-mark-javac-not-overridden-in-parallel-conditional.tsv, 6, true",
-        "card-mark-javac-not-overridden-in-serial.tsv, 6, false",
-        "card-mark-javac-not-overridden-in-serial-conditional.tsv, 3, true",
-        "card-mark-javac-enter-class-parallel.tsv, 27, false",
-        "card-mark-javac-undet-var-serial.tsv, 12, false",
+        "card-mark-javac-check-compatible-upper-bounds-parallel.tsv, 11, false",
+        "card-mark-javac-check-compatible-upper-bounds-parallel-conditional.tsv, 12, true",
+        "card-mark-javac-check-compatible-upper-bounds-serial.tsv, 10, false",
+        "card-mark-javac-check-compatible-upper-bounds-serial-conditional.tsv, 12, true",
     })
     void reportsJavacsCardMarks(String resource, int marks, boolean conditional) {
         Listing method = Architecture.AARCH64.load(resource);

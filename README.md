@@ -2101,9 +2101,10 @@ since the store of the new top can start the iteration. The stores addressed by 
 object are its initialisation.
 
 Each allocation belongs to the smallest natural loop containing it, or, if none does, to
-the cycle in the control flow graph containing it. On x86, the `list.add` loop on JDK 25 is
-entered in its middle and, because calls are assumed to return, also reached through an
-uncommon trap's call; neither entry dominates the other, so it is no natural loop. A loop
+the cycle in the control flow graph containing it, for loops C2 enters at more than one
+place. (Calls into uncommon traps never return, so they end their paths: on x86 the
+`list.add` loop on JDK 25 is entered in its middle and, when the trap's call fell through,
+was also reached through it, so it wasn't a natural loop.) A loop
 is reported if it has at least 10% of the method's samples (or always, without samples).
 For the profile above:
 

@@ -2,9 +2,11 @@ package instructive.analyse;
 
 import instructive.disassemble.Address;
 import instructive.disassemble.Instruction;
+import instructive.disassemble.InstructionKind;
 import instructive.disassemble.MemoryAccess;
 import instructive.disassemble.RegisterModel;
 import instructive.disassemble.RegisterUsage;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -20,6 +22,9 @@ import java.util.Set;
  * the graphs, {@link MemoryLocations}, {@link Spills} and {@link IssueSchedule} made 4.25 M
  * searches for a recording's 820 k instructions, about 11% of the native analysis. Meant to
  * live as long as one method's {@link MethodGraphs}; not thread-safe.
+ *
+ * <p>Knowing the code, it also says what a call writes that its encoding doesn't: the
+ * register it returns its result in, if it returns one ({@link CallEffects#result}).
  */
 final class CachingRegisterModel implements RegisterModel {
 
@@ -79,7 +84,8 @@ final class CachingRegisterModel implements RegisterModel {
         if (known == null) {
             Instruction instruction = code.get(index);
             EncodingCachingRegisterModel.Entry entry = entry(index, instruction);
-            known = numbered[index] = entry == null
+            // A call's usage depends on the code around it (CallEffects), not on its encoding.
+            known = numbered[index] = entry == null || isCall(instruction)
                     ? numbers.numbered(usage(index), stackPointer)
                     : entry.numbered(texts, instruction);
         }
@@ -93,6 +99,20 @@ final class CachingRegisterModel implements RegisterModel {
         }
         return new CachingRegisterModel(registers instanceof CachingRegisterModel caching ? caching.model : registers,
                 controlFlow);
+    }
+
+    private static boolean isCall(Instruction instruction) {
+        return instruction.kind() == InstructionKind.CALL || instruction.kind() == InstructionKind.INDIRECT_CALL;
+    }
+
+    // A call's usage, writing the register it returns its result in, if it returns one.
+    private static RegisterUsage withResult(RegisterUsage usage, Optional<String> result) {
+        if (result.isEmpty() || usage.writes().contains(result.get())) {
+            return usage;
+        }
+        Set<String> writes = new LinkedHashSet<>(usage.writes());
+        writes.add(result.get());
+        return new RegisterUsage(usage.reads(), writes, usage.stored(), usage.known());
     }
 
     // Instruction i's entry in the encoding cache, or null if it has none (or there's no such cache).
@@ -134,7 +154,11 @@ final class CachingRegisterModel implements RegisterModel {
         if (known == null) {
             Instruction instruction = code.get(index);
             EncodingCachingRegisterModel.Entry entry = entry(index, instruction);
-            known = usage[index] = entry == null ? model.usage(instruction) : entry.usage(texts.model(), instruction);
+            known = entry == null ? model.usage(instruction) : entry.usage(texts.model(), instruction);
+            if (isCall(instruction)) {
+                known = withResult(known, CallEffects.result(code, index));
+            }
+            usage[index] = known;
         }
         return known;
     }

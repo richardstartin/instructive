@@ -228,37 +228,13 @@ public final class SplicedCode {
     /**
      * The method's own hottest innermost loop, or -1 if none of its loops has samples: of
      * the loops whose header is in the method's code, one with no other such loop inside
-     * it, with most samples (the stubs spliced into it included). Loops in the stubs aren't
+     * it but cold ones ({@link IssueSchedule#hottestLoop}), with most samples (the stubs
+     * spliced into it included). Loops in the stubs aren't
      * the user's code, so {@code gantt} doesn't choose them unless asked.
      */
     public int hottestMethodLoop(long[] samples) {
-        List<ControlFlowGraph.Loop> loops = controlFlow.loops();
-        int best = -1;
-        long bestSamples = 0;
-        for (int l = 0; l < loops.size(); l++) {
-            if (controlFlow.blocks().get(loops.get(l).header()).start() >= methodLength) {
-                continue;
-            }
-            boolean innermost = true;
-            for (int other = 0; other < loops.size() && innermost; other++) {
-                innermost = other == l || controlFlow.blocks().get(loops.get(other).header()).start() >= methodLength
-                        || !loops.get(l).blocks().get(loops.get(other).header())
-                        || loops.get(other).header() == loops.get(l).header();
-            }
-            long total = 0;
-            BitSet blocks = loops.get(l).blocks();
-            for (int b = blocks.nextSetBit(0); b >= 0; b = blocks.nextSetBit(b + 1)) {
-                ControlFlowGraph.BasicBlock block = controlFlow.blocks().get(b);
-                for (int i = block.start(); i < block.end(); i++) {
-                    total += samples[i];
-                }
-            }
-            if (innermost && total > bestSamples) {
-                best = l;
-                bestSamples = total;
-            }
-        }
-        return best;
+        return IssueSchedule.hottestLoop(controlFlow, samples,
+                loop -> controlFlow.blocks().get(controlFlow.loops().get(loop).header()).start() < methodLength);
     }
 
     /** The copy an instruction is in, if it isn't the method's. */

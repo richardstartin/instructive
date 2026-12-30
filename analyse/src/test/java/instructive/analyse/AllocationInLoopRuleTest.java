@@ -91,11 +91,12 @@ class AllocationInLoopRuleTest {
                 arguments(Architecture.AARCH64, "box-longs.tsv", 0x70, "24", 94, 9),
                 arguments(Architecture.X86, "box-longs.tsv", 0x70, "24", 98, 1),
                 // list.add(d[i]): the box, and on AArch64 the growth of the list's array,
-                // whose size is computed, on paths with no samples. On x86 the loop is
-                // entered in the middle and also reached through an uncommon trap's call,
-                // so it is a cycle rather than a natural loop.
+                // whose size is computed, on paths with no samples. On x86 the loop starts
+                // at the allocation (+0xf0) and is entered in the middle, at +0x1a0; an
+                // uncommon trap's call falling through into it made it a cycle headed +0xa5
+                // rather than a natural loop.
                 arguments(Architecture.AARCH64, "list-add.tsv", 0x350, "?,16,?", 77, 19),
-                arguments(Architecture.X86, "list-add.tsv", 0xa5, "16", 94, 5),
+                arguments(Architecture.X86, "list-add.tsv", 0x1a0, "16", 94, 5),
                 // Integer s = 0; s += d[i]: JDK 17 (and 21) box every partial sum, two per
                 // iteration of the loop unrolled twice; JDK 25's escape analysis removes them.
                 arguments(Architecture.AARCH64, "sum-boxed-jdk17.tsv", 0xb0, "16,16", 96, 24),

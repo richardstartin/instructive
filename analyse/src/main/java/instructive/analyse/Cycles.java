@@ -8,8 +8,9 @@ import java.util.List;
 
 /**
  * Cycles in a control flow graph that may not be natural loops: entered at more than one
- * place, as when C2 enters a rotated loop in its middle and the graph also lets an
- * uncommon trap's call fall through into it (calls are assumed to return).
+ * place, as when C2 enters a rotated loop in its middle and another path enters it too.
+ * (While uncommon traps' calls fell through, they joined unrelated paths into cycles of
+ * most of a method; {@link CallEffects#isUncommonTrap} ends their paths.)
  */
 final class Cycles {
 
