@@ -20,6 +20,16 @@ public interface FrameModel {
     String stackPointer();
 
     /**
+     * The canonical name of the register calls leave the return address in ({@code x30}), if
+     * the architecture has one: a frame record stores it with the frame pointer
+     * ({@code stp x29, x30, [sp, #0x10]}), which is the frame's bookkeeping, not a spill.
+     * Empty on x86-64, whose calls push the return address.
+     */
+    default Optional<String> linkRegister() {
+        return Optional.empty();
+    }
+
+    /**
      * The canonical name of the register HotSpot keeps the current thread in: {@code x28},
      * {@code r15}. Memory addressed from it is the runtime's (TLAB top, G1's queue indexes).
      */

@@ -189,7 +189,7 @@ public final class LongDependencyChainRule {
         // without samples): a chain through an arm that wasn't run, or out into a slow path,
         // says nothing about the code that ran. They follow spills to their reloads where no
         // call comes between.
-        BitSet taken = TakenPaths.of(controlFlow, sampleCounts);
+        BitSet taken = graphs.takenPaths(sampleCounts);
         DependencyGraph.StraightLineChains takenChains = graph.chainsWithin(taken);
         for (int i = 0; i < graph.size(); i++) {
             if (takenChains.length(i) < minimumChainLength || takenChains.isExtended(i)) {

@@ -32,76 +32,122 @@ final class TakenPaths {
     static BitSet of(ControlFlowGraph controlFlow, long[] samples) {
         List<ControlFlowGraph.BasicBlock> blocks = controlFlow.blocks();
         int count = blocks.size();
-        BitSet taken = new BitSet(count);
-        taken.set(0, count);
-        long[] blockSamples = new long[count];
-        long total = 0;
+        int words = (count + 63) >>> 6;
+        // Only whether a set of blocks has samples matters, never how many: the sampled
+        // blocks as a bit row, so each question is a few word operations.
+        long[] sampled = new long[words];
+        boolean any = false;
         for (ControlFlowGraph.BasicBlock block : blocks) {
             for (int i = block.start(); i < block.end(); i++) {
-                blockSamples[block.index()] += samples[i];
+                if (samples[i] != 0) {
+                    sampled[block.index() >>> 6] |= 1L << block.index();
+                    any = true;
+                    break;
+                }
             }
-            total += blockSamples[block.index()];
         }
-        if (total == 0) {
+        BitSet taken = new BitSet(count);
+        taken.set(0, count);
+        if (!any) {
             return taken;
         }
-        // What each block reaches along forward edges, itself included: in reverse of
-        // reverse postorder, every forward successor is done first.
-        BitSet[] reach = new BitSet[count];
+        // What each block reaches along forward edges, itself included, as rows of one bit
+        // matrix: in reverse of reverse postorder, every forward successor is done first.
+        long[] reach = new long[count * words];
+        boolean[] reachesSamples = new boolean[count];
         int[] order = controlFlow.reversePostorder();
         for (int k = order.length - 1; k >= 0; k--) {
             int b = order[k];
-            BitSet reached = new BitSet(count);
-            reached.set(b);
+            int row = b * words;
+            reach[row + (b >>> 6)] |= 1L << b;
+            boolean reaches = (sampled[b >>> 6] & 1L << b) != 0;
             for (int successor : blocks.get(b).successors()) {
-                if (!controlFlow.isRetreating(b, successor) && reach[successor] != null) {
-                    reached.or(reach[successor]);
+                if (!controlFlow.isRetreating(b, successor)) {
+                    int from = successor * words;
+                    for (int w = 0; w < words; w++) {
+                        reach[row + w] |= reach[from + w];
+                    }
+                    reaches |= reachesSamples[successor];
                 }
             }
-            reach[b] = reached;
+            reachesSamples[b] = reaches;
         }
+        long[] left = new long[words];
         // Roots (no forward predecessor) whose code has no samples, and what only they reach.
-        BitSet fromSampledRoots = new BitSet(count);
-        BitSet fromColdRoots = new BitSet(count);
+        long[] fromSampledRoots = new long[words];
+        long[] fromColdRoots = new long[words];
         for (int b = 0; b < count; b++) {
-            if (!isRoot(controlFlow, b)) {
-                continue;
+            if (isRoot(controlFlow, b)) {
+                or(reachesSamples[b] ? fromSampledRoots : fromColdRoots, reach, b * words, words);
             }
-            (samples(reach[b], blockSamples) > 0 ? fromSampledRoots : fromColdRoots).or(reach[b]);
         }
-        fromColdRoots.andNot(fromSampledRoots);
-        taken.andNot(fromColdRoots);
-        // At each fork, the successors not taken.
+        for (int w = 0; w < words; w++) {
+            left[w] = fromColdRoots[w] & ~fromSampledRoots[w];
+        }
+        // At each fork, the successors not taken. A successor's own blocks (those it reaches
+        // and no sibling does) are none exactly when a sibling reaches it: it reaches itself,
+        // and what a sibling reaches, everything it reaches is reached by too.
         for (int b = 0; b < count; b++) {
             int[] successors = forwardSuccessors(controlFlow, b);
             if (successors.length < 2) {
                 continue;
             }
-            BitSet[] own = new BitSet[successors.length];
-            long[] ownSamples = new long[successors.length];
+            boolean[] ownless = new boolean[successors.length];
+            boolean[] ownSampled = new boolean[successors.length];
             for (int s = 0; s < successors.length; s++) {
-                own[s] = (BitSet) reach[successors[s]].clone();
-                for (int t = 0; t < successors.length; t++) {
-                    if (t != s) {
-                        own[s].andNot(reach[successors[t]]);
-                    }
+                int successor = successors[s];
+                for (int t = 0; t < successors.length && !ownless[s]; t++) {
+                    ownless[s] = t != s && (reach[successors[t] * words + (successor >>> 6)] & 1L << successor) != 0;
                 }
-                ownSamples[s] = samples(own[s], blockSamples);
+                if (!ownless[s]) {
+                    ownSampled[s] = own(reach, words, successors, s, sampled, null);
+                }
             }
             for (int s = 0; s < successors.length; s++) {
-                if (ownSamples[s] > 0 || own[s].isEmpty()) {
+                if (ownSampled[s] || ownless[s]) {
                     continue;
                 }
                 for (int t = 0; t < successors.length; t++) {
-                    if (t != s && (ownSamples[t] > 0
-                            || own[t].isEmpty() && samples(reach[successors[t]], blockSamples) > 0)) {
-                        taken.andNot(own[s]);
+                    if (t != s && (ownSampled[t] || ownless[t] && reachesSamples[successors[t]])) {
+                        own(reach, words, successors, s, null, left);
                         break;
                     }
                 }
             }
         }
+        taken.andNot(BitSet.valueOf(left));
         return taken;
+    }
+
+    /**
+     * The own blocks of {@code successors[s]}, what it reaches and none of the others does:
+     * whether any is in {@code mask}, or with {@code into}, added to it (then false).
+     */
+    private static boolean own(long[] reach, int words, int[] successors, int s, long[] mask, long[] into) {
+        int row = successors[s] * words;
+        for (int w = 0; w < words; w++) {
+            long bits = reach[row + w];
+            if (mask != null) {
+                bits &= mask[w];
+            }
+            for (int t = 0; t < successors.length && bits != 0; t++) {
+                if (t != s) {
+                    bits &= ~reach[successors[t] * words + w];
+                }
+            }
+            if (into != null) {
+                into[w] |= bits;
+            } else if (bits != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void or(long[] into, long[] matrix, int row, int words) {
+        for (int w = 0; w < words; w++) {
+            into[w] |= matrix[row + w];
+        }
     }
 
     private static boolean isRoot(ControlFlowGraph controlFlow, int block) {
@@ -131,13 +177,5 @@ final class TakenPaths {
             }
         }
         return java.util.Arrays.copyOf(forward, n);
-    }
-
-    private static long samples(BitSet blocks, long[] blockSamples) {
-        long sum = 0;
-        for (int b = blocks.nextSetBit(0); b >= 0; b = blocks.nextSetBit(b + 1)) {
-            sum += blockSamples[b];
-        }
-        return sum;
     }
 }

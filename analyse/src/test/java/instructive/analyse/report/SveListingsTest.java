@@ -39,8 +39,9 @@ class SveListingsTest {
                 Arguments.of("select", true, Set.of()),
                 // Offsets C2 can't prove don't alias: scalar either way.
                 Arguments.of("daxpyWithOffsets", false, Set.of("MissedVectorisation")),
-                // An uninlined call in the condition: scalar, with range checks, either way.
-                Arguments.of("addWithCallInCondition", false, Set.of("FailedCheck", "NotUnrolledLoop")));
+                // An uninlined call in the condition: scalar, with range checks, either way, and
+                // the arrays kept in stack slots across the call, reloaded each iteration.
+                Arguments.of("addWithCallInCondition", false, Set.of("FailedCheck", "NotUnrolledLoop", "StackSpill")));
     }
 
     @ParameterizedTest

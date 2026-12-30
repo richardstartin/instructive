@@ -949,19 +949,9 @@ public final class DependencyGraph {
         Relation.Builder within = new Relation.Builder(size, registerDefinitions.scratch());
         for (int i = 0; i < size; i++) {
             if (blocks.get(controlFlow.blockOf(i))) {
-                for (int r = 0, n = registerDefinitions.readCount(i); r < n; r++) {
-                    int q = registerDefinitions.slot(i, r);
-                    for (int k = forward.start(q), e = forward.end(q); k < e; k++) {
-                        within.add(forward.value(k));
-                    }
-                }
+                addWriters(within, registerDefinitions, forward, i);
                 if (frames != null) {
-                    for (int r = 0, n = frames.readCount(i); r < n; r++) {
-                        int q = frames.slot(i, r);
-                        for (int k = frameForward.start(q), e = frameForward.end(q); k < e; k++) {
-                            within.add(frameForward.value(k));
-                        }
-                    }
+                    addWriters(within, frames, frameForward, i);
                 }
                 within.sortRow();
             }
@@ -978,6 +968,41 @@ public final class DependencyGraph {
             }
         }
         return new StraightLineChains(lengths, longestWriter, extendedBy);
+    }
+
+    /**
+     * Each instruction's writers of the registers it reads, along paths through
+     * {@code blocks} alone (as {@link #chainsWithin} has them, registers only): a write
+     * reaching the read only by way of a block outside isn't one. Within one pass through
+     * the code, or with {@code roundLoops} round retreating edges too, from one iteration
+     * into the next. Rows of instructions outside {@code blocks} are empty.
+     */
+    Relation takenDependencies(BitSet blocks, boolean roundLoops) {
+        Relation forward = roundLoops ? registerDefinitions.allWithin(blocks) : registerDefinitions.forwardWithin(blocks);
+        Relation.Builder within = new Relation.Builder(order.length, registerDefinitions.scratch());
+        for (int i = 0; i < order.length; i++) {
+            if (blocks.get(controlFlow.blockOf(i))) {
+                addWriters(within, registerDefinitions, forward, i);
+                within.sortRow();
+            }
+            within.endRow();
+        }
+        return within.build();
+    }
+
+    // Adds the writers `solved` gives each of instruction i's reads in `definitions` to the row.
+    private static void addWriters(Relation.Builder row, ReachingDefinitions definitions, Relation solved, int i) {
+        for (int r = 0, n = definitions.readCount(i); r < n; r++) {
+            int q = definitions.slot(i, r);
+            for (int k = solved.start(q), e = solved.end(q); k < e; k++) {
+                row.add(solved.value(k));
+            }
+        }
+    }
+
+    /** The bit sets and buffers this graph's solves use, for solving more in the same. */
+    Scratch scratch() {
+        return registerDefinitions.scratch();
     }
 
     /**

@@ -27,6 +27,8 @@ public final class MethodGraphs {
     private List<BitSet> loopBodies;
     private List<BitSet> cycles;
     private int[] smallestLoopByBlock;
+    private long[] takenPathsSamples;
+    private BitSet takenPaths;
     private CardMarkModel cardModel;
     private CardRegions cardRegions;
 
@@ -110,6 +112,20 @@ public final class MethodGraphs {
             exactMemoryDependencies = DependencyGraph.withMemory(dependencies(), registerFlow(), memoryLocations(), false);
         }
         return exactMemoryDependencies;
+    }
+
+    /**
+     * The blocks on paths the samples show are taken ({@link TakenPaths#of}), given each
+     * instruction's {@code samples}; remembered for the last samples asked (compared by
+     * contents), so rules given the same samples share one answer. Shared: callers mustn't
+     * change it.
+     */
+    BitSet takenPaths(long[] samples) {
+        if (takenPaths == null || !java.util.Arrays.equals(samples, takenPathsSamples)) {
+            takenPaths = TakenPaths.of(controlFlow, samples);
+            takenPathsSamples = samples.clone();
+        }
+        return takenPaths;
     }
 
     /**
