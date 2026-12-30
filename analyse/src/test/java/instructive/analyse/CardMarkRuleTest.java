@@ -1,6 +1,7 @@
 package instructive.analyse;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
@@ -119,6 +120,9 @@ class CardMarkRuleTest {
         "X86, list-add.tsv",
         "AARCH64, new-pairs.tsv",
         "X86, new-pairs.tsv",
+        // javac's Resolve.notOverriddenIn, two G1 post-barriers in a loop whose calls the
+        // register model lets values through: a field load seemed to check the card with 0
+        "AARCH64, g1-javac-not-overridden-in.tsv",
     })
     void notReported(Architecture architecture, String resource) {
         Listing method = architecture.load(resource);
@@ -126,6 +130,40 @@ class CardMarkRuleTest {
         assertEquals(List.of(), sampled, () -> describe(sampled));
         List<CardMarkInLoop> unsampled = new CardMarkRule(architecture.cardMarks).apply(method.code(), architecture.registers);
         assertEquals(List.of(), unsampled, () -> describe(unsampled));
+    }
+
+    // javac compiling (perf/JavacLoop.java) on JDK 25, macOS aarch64, under the Serial and
+    // Parallel collectors with and without UseCondCardMark: large methods whose loops make
+    // calls, which the register model lets every register cross. Resolve.notOverriddenIn is
+    // g1-javac-not-overridden-in.tsv's method; in enterClass and UndetVar.<init> byte fields
+    // of objects whose base seemed to come from a card index (ldrsb w14, [x22, #0x10]) were
+    // taken for checks compared with 0, so unconditional marks were reported as conditional.
+    @ParameterizedTest(name = "{0}")
+    @CsvSource({
+        "card-mark-javac-not-overridden-in-parallel.tsv, 4, false",
+        "card-mark-javac-not-overridden-in-parallel-conditional.tsv, 6, true",
+        "card-mark-javac-not-overridden-in-serial.tsv, 6, false",
+        "card-mark-javac-not-overridden-in-serial-conditional.tsv, 3, true",
+        "card-mark-javac-enter-class-parallel.tsv, 27, false",
+        "card-mark-javac-undet-var-serial.tsv, 12, false",
+    })
+    void reportsJavacsCardMarks(String resource, int marks, boolean conditional) {
+        Listing method = Architecture.AARCH64.load(resource);
+        List<CardMarkInLoop> hot = new CardMarkRule(Architecture.AARCH64.cardMarks)
+                .apply(method.code(), Architecture.AARCH64.registers, method::count);
+        assertFalse(hot.isEmpty(), resource);
+        List<CardMarkInLoop> all = new CardMarkRule(Architecture.AARCH64.cardMarks, 0)
+                .apply(method.code(), Architecture.AARCH64.registers, method::count);
+        List<CardMarkInLoop.CardMark> found = all.stream().flatMap(loop -> loop.marks().stream()).toList();
+        assertEquals(marks, found.size(), () -> describe(all));
+        for (CardMarkInLoop.CardMark mark : found) {
+            assertEquals(conditional, mark.conditional(), () -> describe(all));
+            // The card itself: the table's base plus the card index, no displacement.
+            assertEquals(0, Architecture.AARCH64.registers.memoryAccesses(mark.dirty()).get(0).address().displacement(),
+                    mark.dirty()::text);
+            mark.check().ifPresent(check -> assertEquals(0,
+                    Architecture.AARCH64.registers.memoryAccesses(check).get(0).address().displacement(), check::text));
+        }
     }
 
     @Test
@@ -153,6 +191,10 @@ class CardMarkRuleTest {
         // aren't card marks.
         assertTrue(model.describe(aarch64("d344fcad", "lsr x13, x5, #4")).isEmpty());
         assertTrue(model.describe(aarch64("390000ec", "strb w12, [x7]")).isEmpty());
+        // A card is addressed by the table's base and the card index alone: with a
+        // displacement, a byte store of zero clears a boolean field, a byte load reads one.
+        assertTrue(model.describe(aarch64("3900429f", "strb wzr, [x20, #0x10]")).isEmpty());
+        assertTrue(model.describe(aarch64("3940300a", "ldrb w10, [x0, #0xc]")).isEmpty());
     }
 
     @Test
@@ -168,6 +210,8 @@ class CardMarkRuleTest {
                 model.describe(x86("80 3a 02", "cmp byte ptr [rdx], 0x2")).orElseThrow());
         assertTrue(model.describe(x86("49 c1 e8 04", "shr r8, 0x4")).isEmpty());
         assertTrue(model.describe(x86("41 88 18", "mov byte ptr [r8], bl")).isEmpty());
+        assertTrue(model.describe(x86("41 c6 43 10 00", "mov byte ptr [r11 + 0x10], 0x0")).isEmpty());
+        assertTrue(model.describe(x86("80 7a 0c 00", "cmp byte ptr [rdx + 0xc], 0x0")).isEmpty());
     }
 
     private static Instruction aarch64(String word, String text) {

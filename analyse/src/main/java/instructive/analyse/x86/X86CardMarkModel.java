@@ -122,11 +122,12 @@ public final class X86CardMarkModel implements CardMarkModel {
         }
     }
 
-    // The registers addressing a byte in memory, "byte ptr [rax + rbx]", or none if the
-    // operand isn't one.
+    // The registers addressing a card, "byte ptr [rax + rbx]", or none if the operand isn't a
+    // byte addressed by registers alone: a card's address is the table's base plus the card
+    // index ("byte ptr [r11 + 0x10]" is a boolean field).
     private static List<String> address(Operand operand) {
         Pointer pointer = X86Operands.plainPointer(operand);
-        return pointer != null && pointer.size() == 1 ? registers(pointer) : List.of();
+        return pointer != null && pointer.size() == 1 && pointer.displacement() == 0 ? registers(pointer) : List.of();
     }
 
     // The tracked registers of an address, in order.

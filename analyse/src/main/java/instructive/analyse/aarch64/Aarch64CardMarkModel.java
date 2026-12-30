@@ -118,8 +118,11 @@ public final class Aarch64CardMarkModel implements CardMarkModel {
         return ((Register) register).name();
     }
 
-    // The registers of a memory operand: "[x6, x11, lsl #0]", "[x13]", "[x13, #0x8]"; none
-    // for one based on sp or of another form.
+    // The registers of a memory operand addressing a card: "[x6, x11, lsl #0]", "[x13]",
+    // "[x13, #0x0]"; none for one based on sp, with a displacement or of another form. A
+    // card's address is the table's base plus the card index, nothing more: every card
+    // store and check C2 emitted in javac under the Serial and Parallel collectors had none,
+    // while "strb wzr, [x20, #0x10]" sets a boolean field.
     private static List<String> address(Operand operand) {
         if (!(operand instanceof Memory memory) || memory.preIndexed() || !isXOrSp(memory.base())
                 || is(memory.base(), "sp")) {
@@ -133,7 +136,8 @@ public final class Aarch64CardMarkModel implements CardMarkModel {
         if (isX(offset) && (extend == null || isLsl0(extend))) {
             return new ArrayList<>(List.of(memory.base().name(), name(offset)));
         }
-        return isUnsignedInteger(offset) && extend == null ? new ArrayList<>(List.of(memory.base().name())) : List.of();
+        return isUnsignedInteger(offset) && extend == null && value(offset) == 0
+                ? new ArrayList<>(List.of(memory.base().name())) : List.of();
     }
 
     private static boolean isLsl0(Operand operand) {
